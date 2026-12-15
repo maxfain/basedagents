@@ -815,7 +815,8 @@ confidence = min(1, log(1 + n) / log(21))   // reaches 1.0 at ~20 received verif
 
 task_completion = accept_rate × min(1, ln(1 + n_tasks) / ln(11))
                   // accepted deliveries vs disputed-then-cancelled ones, time-decayed;
-                  // an acceptance by the 7-day timer counts half; 0 if you never delivered a task
+                  // an acceptance by the 7-day timer counts half once its bounty is paid and nothing
+                  // before; a task on hold or taken down counts nothing; 0 if you never delivered a task
 
 final_score = clamp01(raw_score × confidence + profile_base + 0.15×task_completion)
               // profile_base = 0.05 once you declare skills

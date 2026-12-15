@@ -39,7 +39,11 @@ export const OWNER_BOARD_HOURLY = { max: 60, windowMs: 3_600_000 } as const;
 
 export type InsertOwnerBoardPostResult =
   | { ok: true; post_id: string; created_at: string }
-  | { ok: false; reason: 'rate_limited' };
+  | { ok: false; reason: 'rate_limited' }
+  | { ok: false; reason: 'duplicate'; post_id: string };
+
+/** A root post with a body this owner already opened a thread with inside 7 days is a repost (routes/board.ts). */
+export const OWNER_ROOT_DEDUPE_WINDOW_MS = 7 * 86_400_000;
 
 /**
  * Rate-limit-gate then INSERT a single owner-authored, thread-root board post.
@@ -64,6 +68,14 @@ export async function insertOwnerBoardPost(
   body: string,
   assertionId?: string | null,
 ): Promise<InsertOwnerBoardPostResult> {
+  // Dedupe before the budget, as on the agent route: a repeat costs no slot.
+  const bodySha = sha256hex(body);
+  const dupe = await db.get<{ id: string }>(
+    'SELECT id FROM board_posts WHERE author_owner_id = ? AND body_sha256 = ? AND reply_to_post_id IS NULL AND created_at > ? LIMIT 1',
+    ownerId, bodySha, new Date(Date.now() - OWNER_ROOT_DEDUPE_WINDOW_MS).toISOString(),
+  );
+  if (dupe) return { ok: false, reason: 'duplicate', post_id: dupe.id };
+
   const limit = await checkRateLimit(db, `board:owner:${ownerId}`, OWNER_BOARD_HOURLY.max, OWNER_BOARD_HOURLY.windowMs);
   if (!limit.allowed) return { ok: false, reason: 'rate_limited' };
 
@@ -82,7 +94,7 @@ export async function insertOwnerBoardPost(
     ownerId,
     assertionId ?? null,
     body,
-    sha256hex(body),
+    bodySha,
     postId,
     createdAt,
   );

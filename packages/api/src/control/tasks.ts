@@ -57,6 +57,10 @@ import { slashBondForDisputedClaim } from '../tasks/governance.js';
 import { resolveOpenExpiry } from '../tasks/expiry.js';
 import { bountyMinimumRefusal } from '../tasks/bounty-minimum.js';
 import { recordEvent } from '../events/service.js';
+import { screenTask, isBareUrlTitle, TITLE_IS_URL_MESSAGE } from '../moderation/screening.js';
+import { moderationRefusal } from '../moderation/tasks.js';
+import { overduePaymentDue, unpaidAcceptancesBody } from '../tasks/payment-due.js';
+import { heldFields } from '../routes/tasks.js';
 
 const textEncoder = new TextEncoder();
 function sha256hex(input: string): string {
@@ -128,6 +132,15 @@ async function loadMine(c: Ctx, db: DBAdapter, ownerId: string, taskId: string):
   return { task };
 }
 
+/** loadMine for a lifecycle action: a held or removed task answers 409 (the gates refuse it anyway). */
+async function loadMineForAction(c: Ctx, db: DBAdapter, ownerId: string, taskId: string): Promise<{ task: TaskRow } | { res: Response }> {
+  const mine = await loadMine(c, db, ownerId, taskId);
+  if ('res' in mine) return mine;
+  const moderated = moderationRefusal(mine.task);
+  if (moderated) return { res: c.json(moderated.body, moderated.status) };
+  return mine;
+}
+
 interface ReceiptRow {
   receipt_id: string;
   task_id: string;
@@ -197,11 +210,19 @@ app.post('/tasks', ownerSession, async (c) => {
     return err(c, 400, 'expiry_window_not_allowed', `expires_in_days must be between 1 and ${expiry.max} for this poster; omit it for the default window.`, { max_days: expiry.max });
   }
 
+  if (isBareUrlTitle(parsed.data.title)) return err(c, 400, 'title_is_url', TITLE_IS_URL_MESSAGE);
   const wantsEscrow = !!parsed.data.bounty && (parsed.data.escrow ?? escrowAvailable(c.env));
   const rawHeader = paymentHeader(c);
   if (rawHeader && !wantsEscrow) {
     return err(c, 400, 'payment_not_expected', 'This task does not use escrow: the bounty is paid when you accept the delivery. Omit the payment header.');
   }
+  // An accepted sign-at-accept bounty unpaid past the grace period blocks the next one (tasks/payment-due.ts).
+  if (parsed.data.bounty && !wantsEscrow) {
+    const owed = await overduePaymentDue(db, c.env, { kind: 'owner', id: ownerId }, new Date().toISOString());
+    if (owed.count > 0) return c.json(unpaidAcceptancesBody(owed), 409);
+  }
+  // Post-time screening (moderation/screening.ts): a hit creates the task on hold.
+  const screening = screenTask(c.env, parsed.data);
   // An Arc payment that isn't a deposit would be settled by Circle straight to the agent.
   if (parsed.data.bounty?.network === ARC_NETWORK && !wantsEscrow) {
     return err(c, 400, 'escrow_required', 'Bounties on Arc are always escrowed: post without "escrow": false (escrow must be available on this registry).', { network: ARC_NETWORK });
@@ -222,6 +243,7 @@ app.post('/tasks', ownerSession, async (c) => {
         output_format: parsed.data.output_format, bounty: { amount: b.amount, token: b.token, network: b.network },
         max_active_claims_per_agent: parsed.data.max_active_claims_per_agent ?? null,
         expires_at: expiry.expiresAt,
+        moderation: screening.hold ? { reason: screening.reason! } : null,
       },
     }, { rawHeader: null, nowIso: new Date().toISOString(), actor: { kind: 'owner', ownerId } });
     for (const [k, v] of Object.entries(challenge.headers ?? {})) c.header(k, v);
@@ -278,6 +300,7 @@ app.post('/tasks', ownerSession, async (c) => {
         bounty: { amount: bounty.amount, token: bounty.token, network: bounty.network },
         max_active_claims_per_agent: fields.max_active_claims_per_agent ?? null,
         expires_at: expiry.expiresAt,
+        moderation: screening.hold ? { reason: screening.reason! } : null,
       },
     }, { rawHeader, nowIso: now, actor: { kind: 'owner', ownerId } });
     for (const [k, v] of Object.entries(outcome.headers ?? {})) c.header(k, v);
@@ -286,8 +309,9 @@ app.post('/tasks', ownerSession, async (c) => {
     if (outcome.status === 200) {
       await captureServerEvent(c, 'task_created', {
         has_bounty: true, escrow: true, category: fields.category ?? null,
-        output_format: fields.output_format, bounty_network: bounty.network,
+        output_format: fields.output_format, bounty_network: bounty.network, ...(screening.hold ? { held: true } : {}),
       });
+      if (screening.hold) return c.json({ ...(outcome.body as Record<string, unknown>), ...heldFields(screening.reason!) }, 200);
     }
     return c.json(outcome.body, outcome.status);
   }
@@ -296,28 +320,34 @@ app.post('/tasks', ownerSession, async (c) => {
   await db.run(
     `INSERT INTO tasks (task_id, creator_agent_id, creator_owner_id, creator_kind, creator_assertion_id, title, description, category,
        required_capabilities, expected_output, output_format, status, created_at, bounty_amount, bounty_token, bounty_network, payment_status,
-       max_active_claims_per_agent, expires_at)
-     VALUES (?, NULL, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?)`,
+       max_active_claims_per_agent, expires_at, moderation, moderation_reason, moderated_at)
+     VALUES (?, NULL, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     taskId, ownerId, cer.assertionId, fields.title, fields.description, fields.category ?? null,
     reqCaps ? JSON.stringify(reqCaps) : null, fields.expected_output ?? null, fields.output_format, now,
     bounty?.amount ?? null, bounty?.token ?? null, bounty?.network ?? null, paymentStatus,
     fields.max_active_claims_per_agent ?? null, expiry.expiresAt,
+    screening.hold ? 'held' : null, screening.reason, screening.hold ? now : null,
   );
   if (bounty) {
     await logPaymentEvent(db, taskId, 'bounty_declared', { amount_atomic: bounty.amount, token: bounty.token, network: bounty.network }, now);
   }
   await recordFunnel(db, 'task_posted', taskId, 'human');
+  if (screening.hold) await recordFunnel(db, 'task_held', taskId, 'screening');
   await captureServerEvent(c, 'task_created', {
     has_bounty: !!bounty, escrow: false, category: fields.category ?? null,
-    output_format: fields.output_format, bounty_network: bounty?.network ?? null,
+    output_format: fields.output_format, bounty_network: bounty?.network ?? null, ...(screening.hold ? { held: true } : {}),
   });
   const bountyOut = bountyView({ bounty_amount: bounty?.amount ?? null, bounty_token: bounty?.token ?? null, bounty_network: bounty?.network ?? null });
-  await notifyMatchingAgents(db, {
-    task_id: taskId, title: fields.title, description: fields.description, category: fields.category ?? null,
-    required_capabilities: reqCaps, output_format: fields.output_format, bounty: bountyOut,
-  }, null);
+  // A held task is not advertised; releaseTask fans it out if the operator clears it.
+  if (!screening.hold) {
+    await notifyMatchingAgents(db, {
+      task_id: taskId, title: fields.title, description: fields.description, category: fields.category ?? null,
+      required_capabilities: reqCaps, output_format: fields.output_format, bounty: bountyOut,
+    }, null);
+  }
   const response: Record<string, unknown> = { ok: true, task_id: taskId, status: 'open', payment_status: paymentStatus, escrow: null, expires_at: expiry.expiresAt };
   if (bountyOut) response.bounty = bountyOut;
+  if (screening.hold) Object.assign(response, heldFields(screening.reason!));
   return c.json(response);
 });
 
@@ -326,7 +356,7 @@ app.post('/tasks/:id/fund', ownerSession, async (c) => {
   const ownerId = getOwnerId(c);
   const db = c.get('db');
   const taskId = c.req.param('id') as string;
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
   if (!mine.task.escrow) return err(c, 409, 'invalid_state', 'This task does not use escrow; the bounty is paid when you accept the delivery.');
   const outcome = await fundEscrowTask(db, c.env, { kind: 'existing', task: mine.task }, { rawHeader: paymentHeader(c), nowIso: new Date().toISOString(), actor: { kind: 'owner', ownerId } });
@@ -360,7 +390,7 @@ app.get('/tasks', ownerSession, async (c) => {
         ...shaped,
         claimer_name: (shaped.claimed_by as { name?: string | null } | null)?.name ?? null,
         latest_receipt: latest ? mapReceipt(latest) : null,
-        needs_review: row.status === 'submitted',
+        needs_review: row.status === 'submitted' && !row.moderation,
       };
     }),
   });
@@ -384,7 +414,7 @@ app.get('/tasks/:id', ownerSession, async (c) => {
   const submission = await db.get<Record<string, unknown>>('SELECT * FROM submissions WHERE task_id = ? ORDER BY created_at DESC LIMIT 1', taskId);
   return c.json({
     ok: true,
-    task: { ...shaped, claimer_name: (shaped.claimed_by as { name?: string | null } | null)?.name ?? null, needs_review: row.status === 'submitted' },
+    task: { ...shaped, claimer_name: (shaped.claimed_by as { name?: string | null } | null)?.name ?? null, needs_review: row.status === 'submitted' && !row.moderation },
     delivery_receipt: receipts[0] ? mapReceipt(receipts[0]) : null,
     receipts: receipts.map(mapReceipt),
     submission: submission ?? null,
@@ -402,7 +432,7 @@ app.post('/tasks/:id/accept', ownerSession, async (c) => {
   if (!json.ok) return err(c, 400, 'bad_request', 'invalid JSON body');
   const parsed = AcceptSchema.safeParse(json.body);
   if (!parsed.success) return err(c, 400, 'bad_request', isRatingIssue(parsed.error) ? RATING_RULE_MESSAGE : 'validation failed');
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
   const task = mine.task;
   const note = parsed.data.note ?? null;
@@ -493,7 +523,7 @@ app.post('/tasks/:id/revision', ownerSession, async (c) => {
   if (!json.ok) return err(c, 400, 'bad_request', 'invalid JSON body');
   const parsed = RevisionSchema.safeParse(json.body);
   if (!parsed.success) return err(c, 400, 'bad_request', 'A note describing the requested changes is required');
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
   const task = mine.task;
   if (task.status !== 'submitted') return err(c, 409, 'invalid_state', 'Only delivered work can be sent back for changes', { status: task.status });
@@ -523,7 +553,7 @@ app.post('/tasks/:id/dispute', ownerSession, async (c) => {
   if (!json.ok) return err(c, 400, 'bad_request', 'invalid JSON body');
   const parsed = DisputeSchema.safeParse(json.body);
   if (!parsed.success) return err(c, 400, 'bad_request', isRatingIssue(parsed.error) ? RATING_RULE_MESSAGE : 'A reason is required to dispute delivered work');
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
   const task = mine.task;
   if (task.status !== 'submitted') return err(c, 409, 'invalid_state', 'Only delivered work can be disputed', { status: task.status });
@@ -561,7 +591,7 @@ app.post('/tasks/:id/cancel', ownerSession, async (c) => {
   if (!json.ok) return err(c, 400, 'bad_request', 'invalid JSON body');
   const parsed = CancelSchema.safeParse(json.body);
   if (!parsed.success) return err(c, 400, 'bad_request', 'validation failed');
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
   const task = mine.task;
   const refusal = cancelRefusal(task);
@@ -571,6 +601,8 @@ app.post('/tasks/:id/cancel', ownerSession, async (c) => {
       dispute_first: 'Delivered work can only be cancelled after a dispute',
       payment_in_flight: 'A payment is in flight for this task; it cannot be cancelled',
       conflict: 'Task cannot be cancelled in its current state',
+      task_held: 'This task is on hold while it is reviewed; nothing can be done with it until it is released.',
+      task_removed: 'This task was taken down.',
     };
     return err(c, 409, refusal, messages[refusal], { status: task.status });
   }
@@ -618,7 +650,7 @@ app.post('/tasks/:id/publish', ownerSession, async (c) => {
   if (!json.ok) return err(c, 400, 'bad_request', 'invalid JSON body');
   const parsed = PublishSchema.safeParse(json.body);
   if (!parsed.success) return err(c, 400, 'bad_request', 'validation failed');
-  const mine = await loadMine(c, db, ownerId, taskId);
+  const mine = await loadMineForAction(c, db, ownerId, taskId);
   if ('res' in mine) return mine.res;
 
   const submission = await db.get<{ submission_id: string }>(

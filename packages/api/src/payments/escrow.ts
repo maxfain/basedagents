@@ -69,6 +69,12 @@ export interface NewEscrowTask {
   max_active_claims_per_agent?: number | null;
   /** Open window (0047, decision D13): expires_at to stamp; null = never (house standing tasks). */
   expires_at: string | null;
+  /**
+   * Post-time screening verdict (0053, moderation/screening.ts): when set the
+   * task is born `moderation = 'held'` — the deposit is still taken (the
+   * operator releases or removes-and-refunds), but the task is never advertised.
+   */
+  moderation?: { reason: string } | null;
 }
 
 export type FundTarget =
@@ -231,8 +237,8 @@ export async function fundEscrowTask(db: DBAdapter, env: Bindings, target: FundT
            escrow, escrow_status, escrow_leg, escrow_leg_attempts, escrow_wallet,
            payment_status, payment_signature, payment_requirements, payment_payer, payment_nonce, payment_expires_at, payment_verified,
            settle_attempts, settle_broadcast, settle_next_at, max_active_claims_per_agent, expires_at,
-           creator_wallet, manage_token_hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 1, 'funding', 'deposit', 0, ?, 'authorized', ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?)`,
+           creator_wallet, manage_token_hash, moderation, moderation_reason, moderated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, 1, 'funding', 'deposit', 0, ?, 'authorized', ?, ?, ?, ?, ?, 1, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
         n.task_id, n.creator_agent_id, n.creator_owner_id, n.creator_kind, n.creator_assertion_id, n.proposer_signature,
         n.title, n.description, n.category, n.required_capabilities ? JSON.stringify(n.required_capabilities) : null,
         n.expected_output, n.output_format, now, bounty.amount, bounty.token, bounty.network, house.address,
@@ -241,6 +247,7 @@ export async function fundEscrowTask(db: DBAdapter, env: Bindings, target: FundT
         // A wallet poster IS the wallet that paid: taken from the verified payment, never from the request.
         n.creator_kind === 'wallet' ? payer.toLowerCase() : null,
         n.manage_token_hash ?? null,
+        n.moderation ? 'held' : null, n.moderation?.reason ?? null, n.moderation ? now : null,
       );
     } catch (err) {
       if (/UNIQUE/i.test(String(err))) {

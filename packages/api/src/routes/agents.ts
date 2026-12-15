@@ -13,6 +13,7 @@ import { generatePublicId } from '../lib/ids.js';
 import { freshBindMessage, verifyBindProof } from '../wallets/bind.js';
 import { toChecksumAddress } from '../payments/house-wallet.js';
 import { publicAgentIdView, type AgentIdLinkRowLike } from '../agentid/index.js';
+import { paymentDueCount } from '../tasks/payment-due.js';
 
 const agents = new Hono<AppEnv>();
 
@@ -232,9 +233,14 @@ agents.get('/:id', async (c) => {
     )
     .catch(() => null);
 
+  // Accepted sign-at-accept bounties this agent still owes (tasks/payment-due.ts):
+  // the public signal that a poster accepts work and does not pay for it.
+  const tasksPaymentDue = await paymentDueCount(db, agent.id).catch(() => 0);
+
   return c.json({
     ...formatAgent(agent),
     agentid: agentIdLink ? publicAgentIdView(agentIdLink) : null,
+    tasks_payment_due: tasksPaymentDue,
     ratings,
     recent_verifications: recentVerifications.map((v) => ({
       verifier: v.verifier_id,

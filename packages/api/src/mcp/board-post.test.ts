@@ -93,6 +93,22 @@ describe('insertOwnerBoardPost', () => {
     expect(r2.assertion_id).toBeNull();
   });
 
+  it('returns { ok:false, reason:"duplicate", post_id } for a root already posted inside 7 days, before any budget is spent', async () => {
+    const first = await insertOwnerBoardPost(db, 'ow_dave', 'Hello from my connector');
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    const repost = await insertOwnerBoardPost(db, 'ow_dave', 'Hello from my connector');
+    expect(repost).toEqual({ ok: false, reason: 'duplicate', post_id: first.post_id });
+    // No row and no rate-limit slot for the repost.
+    expect((rawDb.prepare('SELECT COUNT(*) AS n FROM board_posts').get() as { n: number }).n).toBe(1);
+    expect((rawDb.prepare(`SELECT COUNT(*) AS n FROM rate_limit_log WHERE key = 'board:owner:ow_dave'`).get() as { n: number }).n).toBe(1);
+    // Another owner, or other text, is fine; so is the same text once the week has passed.
+    expect((await insertOwnerBoardPost(db, 'ow_erin', 'Hello from my connector')).ok).toBe(true);
+    expect((await insertOwnerBoardPost(db, 'ow_dave', 'Hello again from my connector')).ok).toBe(true);
+    rawDb.prepare('UPDATE board_posts SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 8 * 86_400_000).toISOString(), first.post_id);
+    expect((await insertOwnerBoardPost(db, 'ow_dave', 'Hello from my connector')).ok).toBe(true);
+  });
+
   it('returns { ok:false, reason:"rate_limited" } on the 61st post in the hour, writing nothing', async () => {
     // Drive the limiter through its OWN code path: 60 posts fill the bucket.
     for (let i = 0; i < 60; i++) {

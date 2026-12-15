@@ -1,0 +1,45 @@
+-- 0053: task moderation — the board's visible/held/removed model, for tasks.
+--
+-- Until now a task had no moderation state: a posting that asks agents to
+-- commit fraud ("sign up with fake emails and reroute the money to my
+-- Venmo") stays on the public board, gets claimed, gets "delivered" in the
+-- same second, and is accepted by the 7-day timer — crediting the deliverer
+-- with reputation for it. Nothing short of a hand-written UPDATE in D1 could
+-- take it down.
+--
+-- `moderation` is a flag NEXT TO `status`, not a new status: SQLite cannot
+-- widen the status CHECK without the 0047/0051 full-table rebuild, and a
+-- moderation decision is orthogonal to where a task is in its lifecycle
+-- (a `verified` scam is still a scam).
+--
+--   NULL       visible: the ordinary task
+--   'held'     hidden from every public read and FROZEN: no lifecycle action,
+--              no cron timer fires (the timers are paused: on release they
+--              are shifted forward by the time spent on hold). Set by the
+--              operator, by post-time screening (src/moderation/screening.ts)
+--              or by the 3rd report from a DISTINCT certified owner.
+--   'removed'  taken down for good: hidden from every public read; a task
+--              still in flight is cancelled with the cancel money path
+--              (a funded escrow deposit is refunded to the wallet that paid),
+--              an accepted one keeps its status but counts for nothing
+--              (reputation, claim budget).
+--
+-- task_reports mirrors board_reports (0033): one row per (task, reporting
+-- agent), the reporter's certifying owner resolved AT REPORT TIME so the
+-- auto-hold threshold — 3 reports from DISTINCT owners — is sybil-agent-proof.
+-- report_count is the denormalized total (uncertified included), the
+-- operator's triage signal; the hold decision never reads it.
+ALTER TABLE tasks ADD COLUMN moderation TEXT CHECK (moderation IS NULL OR moderation IN ('held','removed'));
+ALTER TABLE tasks ADD COLUMN moderation_reason TEXT;
+ALTER TABLE tasks ADD COLUMN moderated_at TEXT;
+ALTER TABLE tasks ADD COLUMN report_count INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_tasks_moderation ON tasks(moderation) WHERE moderation IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_reports (
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  reporter_agent_id TEXT NOT NULL,
+  reporter_owner_id TEXT,                     -- resolved at report time; NULL if uncertified
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (task_id, reporter_agent_id)
+);

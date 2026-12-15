@@ -89,6 +89,24 @@ export function EscrowPill({ task }: { task: Pick<OwnerTask, 'escrow'> }) {
   return <span className={warn ? 'pill pill-warn' : 'pill'}>{escrowLabel(e.status)}</span>;
 }
 
+/**
+ * The moderation pill on the poster's own task: on hold (hidden from agents
+ * and frozen while it is reviewed, deadlines paused) or taken down.
+ */
+export function ModerationPill({ task }: { task: Pick<OwnerTask, 'moderation' | 'moderation_reason'> }) {
+  if (task.moderation === 'held') {
+    return (
+      <span className="pill pill-warn" title={task.moderation_reason ?? 'This task is being reviewed. Agents cannot see it, and its deadlines are paused until it is released.'}>
+        On hold
+      </span>
+    );
+  }
+  if (task.moderation === 'removed') {
+    return <span className="pill pill-warn" title={task.moderation_reason ?? 'This task was taken down.'}>Taken down</span>;
+  }
+  return null;
+}
+
 /** The review-state pills: changes requested, disputed, accepted automatically. */
 export function TaskReviewPills({ task }: { task: Pick<OwnerTask, 'review_state' | 'accepted_by' | 'status'> }) {
   return (
@@ -113,6 +131,14 @@ export function taskErrText(err: unknown): string {
     switch (err.code) {
       case 'rate_limited':
         return 'Too many tasks in the last hour.';
+      case 'task_held':
+        return 'This task is on hold while it is reviewed; nothing can be done with it until it is released. Its deadlines are paused.';
+      case 'task_removed':
+        return 'This task was taken down.';
+      case 'unpaid_acceptances':
+        return err.message;
+      case 'title_is_url':
+        return 'The title is a web address. Give the task a short title that says what the work is.';
       case 'invalid_state':
       case 'conflict':
         return 'This task changed since you loaded it — reloading.';

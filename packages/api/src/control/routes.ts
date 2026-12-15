@@ -847,6 +847,9 @@ app.post('/board/posts', ownerSession, async (c) => {
   // see insertOwnerBoardPost. assertionId is null on the session-only path.
   const result = await insertOwnerBoardPost(db, ownerId, parsed.data.body, assertionId);
   if (!result.ok) {
+    if (result.reason === 'duplicate') {
+      return c.json({ error: 'conflict', message: 'You already posted this text as a thread in the last 7 days.', post_id: result.post_id }, 409);
+    }
     // The peek above passed but the slot was taken between then and now
     // (concurrent post): same 429 shape. The ceremony has run, but a losing
     // race on the last slot of the hour is the acceptable cost of not holding

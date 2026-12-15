@@ -47,6 +47,9 @@ import { base64urlEncode, timingSafeEqual } from '../mcp/websec.js';
 import { paymentProviderFor } from '../payments/index.js';
 import { atomicToDisplay, usdcToAtomic } from '../payments/x402.js';
 import { fundEscrowTask, acceptEscrowTask, startEscrowLeg } from '../payments/escrow.js';
+import { screenTask, isBareUrlTitle, TITLE_IS_URL_MESSAGE } from '../moderation/screening.js';
+import { moderationRefusal } from '../moderation/tasks.js';
+import { heldFields } from './tasks.js';
 import { escrowDisabledReason, houseWalletFor } from '../payments/house-wallet.js';
 import { PAYMENT_HEADER } from '../payments/accept.js';
 import { resolveOpenExpiry, DEFAULT_OPEN_TTL_DAYS, MAX_OPEN_TTL_DAYS } from '../tasks/expiry.js';
@@ -345,6 +348,11 @@ async function hire(c: Ctx, tier: string | null): Promise<Response> {
     }, 400);
   }
   const data = parsed.data;
+  if (isBareUrlTitle(data.title)) return c.json({ error: 'title_is_url', message: `${TITLE_IS_URL_MESSAGE} Your payment was not used.` }, 400);
+  // Post-time screening (moderation/screening.ts): a hit creates the task on
+  // hold. The deposit is still taken (the poster signed for it) and is
+  // refunded by the operator's take-down or released with the task.
+  const screening = screenTask(c.env, data);
 
   let amount: string;
   if (custom) {
@@ -385,6 +393,7 @@ async function hire(c: Ctx, tier: string | null): Promise<Response> {
       required_capabilities: data.required_capabilities ?? null, expected_output: data.expected_output ?? null,
       output_format: data.output_format, bounty: { amount, token: 'USDC', network: networks[0] },
       max_active_claims_per_agent: null, expires_at: expiry.expiresAt,
+      moderation: screening.hold ? { reason: screening.reason! } : null,
     },
   }, { rawHeader: rawPayment, nowIso: now });
   for (const [k, v] of Object.entries(outcome.headers ?? {})) c.header(k, v);
@@ -394,10 +403,11 @@ async function hire(c: Ctx, tier: string | null): Promise<Response> {
   const task = (await loadTask(db, taskId)) as TaskRow;
   await captureServerEvent(c, 'task_created', {
     has_bounty: true, escrow: true, poster: 'wallet', tier: tier ?? 'custom', category: data.category ?? null,
-    output_format: data.output_format, bounty_network: task.bounty_network,
+    output_format: data.output_format, bounty_network: task.bounty_network, ...(screening.hold ? { held: true } : {}),
   });
   return c.json({
     ...(outcome.body as Record<string, unknown>),
+    ...(screening.hold ? heldFields(screening.reason!) : {}),
     expires_at: expiry.expiresAt,
     poster: { kind: 'wallet', wallet: task.creator_wallet },
     manage: {
@@ -489,6 +499,17 @@ function signInstructions(task: TaskRow, action: TaskAction): Record<string, unk
   };
 }
 
+/**
+ * A held or removed task can still be read by its poster, but no lifecycle
+ * action runs on it (the gates refuse it too; this is the readable answer).
+ */
+function moderatedOr(c: Ctx, authed: Extract<Authorized, { ok: true }>, action: TaskAction): Authorized {
+  if (action === 'read') return authed;
+  const refusal = moderationRefusal(authed.task);
+  if (!refusal) return authed;
+  return { ok: false, res: c.json(refusal.body, refusal.status) };
+}
+
 async function authorize(c: Ctx, action: TaskAction): Promise<Authorized> {
   const db = c.get('db');
   const taskId = c.req.param('id') as string;
@@ -504,7 +525,7 @@ async function authorize(c: Ctx, action: TaskAction): Promise<Authorized> {
   if (auth.startsWith('Bearer ')) {
     const presented = auth.slice(7).trim();
     if (task.manage_token_hash && presented.startsWith(MANAGE_TOKEN_PREFIX) && timingSafeEqual(sha256hex(presented), task.manage_token_hash)) {
-      return { ok: true, task, actor, via: 'token' };
+      return moderatedOr(c, { ok: true, task, actor, via: 'token' }, action);
     }
     return { ok: false, res: c.json({ error: 'invalid_token', message: 'This manage token does not belong to this task. The paying wallet can sign instead.', ...signInstructions(task, action) }, 401) };
   }
@@ -541,7 +562,7 @@ async function authorize(c: Ctx, action: TaskAction): Promise<Authorized> {
       }
       throw err;
     }
-    return { ok: true, task, actor, via: 'wallet' };
+    return moderatedOr(c, { ok: true, task, actor, via: 'wallet' }, action);
   }
 
   return { ok: false, res: c.json({ error: 'auth_required', message: `Send the manage token as "Authorization: Bearer <token>", or have the paying wallet sign the message below and send it as ${WALLET_MESSAGE_HEADER} + ${WALLET_SIGNATURE_HEADER}.`, ...signInstructions(task, action) }, 401) };
@@ -573,7 +594,7 @@ app.get('/:id', async (c) => {
   c.header('Cache-Control', 'no-store');
   return c.json({
     ok: true,
-    task: { ...publicTaskShape(row), needs_review: row.status === 'submitted' },
+    task: { ...publicTaskShape(row), moderation: auth.task.moderation, moderation_reason: auth.task.moderation_reason, needs_review: row.status === 'submitted' && !auth.task.moderation },
     submission: delivery.submission,
     delivery_receipt: delivery.receipts[0] ?? null,
     receipts: delivery.receipts,
@@ -690,6 +711,8 @@ app.post('/:id/cancel', async (c) => {
       dispute_first: 'Delivered work can only be cancelled after a dispute',
       payment_in_flight: 'A payment is in flight for this task; it cannot be cancelled',
       conflict: 'Task cannot be cancelled in its current state',
+      task_held: 'This task is on hold while it is reviewed; nothing can be done with it until it is released.',
+      task_removed: 'This task was taken down.',
     };
     return c.json({ error: refusal, message: messages[refusal], status: task.status }, 409);
   }

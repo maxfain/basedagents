@@ -595,6 +595,12 @@ export type Bindings = {
   // Board: global uncertified-class write valve, posts/hour (default 2000).
   // The emergency dial for a PoW-identity spam wave — see routes/board.ts.
   BOARD_UNCERT_VALVE_HOURLY?: string;
+  // Task moderation (migration 0053). TASK_SCREENING='0' turns post-time text
+  // screening off (default on); PAYMENT_DUE_GRACE_DAYS: days after a creator
+  // accepts a sign-at-accept bounty before an unpaid one blocks their next
+  // declared bounty (default 7, 0 = immediately, max 365).
+  TASK_SCREENING?: string;
+  PAYMENT_DUE_GRACE_DAYS?: string;
   // Claim governance (migration 0044, tasks/governance.ts). All optional with
   // safe defaults; see claimGovernanceConfig for ranges.
   CLAIM_BUDGET_BASE?: string;

@@ -1,10 +1,16 @@
 /**
- * Operator-only console routes (WS5): triage agent feedback.
+ * Operator-only console routes (WS5): triage agent feedback, moderate tasks
+ * and board posts.
  *
  * PROPRIETARY control-plane code — see ./LICENSE and LICENSING.md.
  *
  *   GET  /v1/owner/admin/feedback?status=open|fixed|wont_fix|all&limit=50&before=<next_before>
  *   POST /v1/owner/admin/feedback/:id   { status: open|fixed|wont_fix, note? }
+ *   GET  /v1/owner/admin/tasks?view=held|reported|removed|recent
+ *   POST /v1/owner/admin/tasks/:id/hold|release|remove        { reason? }
+ *   GET  /v1/owner/admin/board/posts?view=held|reported|removed|recent
+ *   POST /v1/owner/admin/board/posts/:id/hold|release|remove  { reason? }
+ *   (the moderation handlers are shared with the ADMIN_SECRET family in routes/admin.ts)
  *
  * Behind the owner session, then ADMIN_OWNER_IDS (comma-separated ow_… ids).
  * Anyone else gets 404, so the routes don't advertise themselves.
@@ -17,6 +23,9 @@ import { ownerSession } from './routes.js';
 import type { FeedbackRow } from '../feedback/service.js';
 import { isAdminOwner } from './admin-ids.js';
 import { runAcquisitionReport } from '../acquisition/report.js';
+import {
+  ActionBodySchema, isModerationAction, adminListTasks, adminTaskAction, adminListPosts, adminPostAction,
+} from '../moderation/handlers.js';
 
 export { isAdminOwner };
 
@@ -100,6 +109,46 @@ admin.get('/admin/acquisition', ownerSession, requireAdmin, async (c) => {
     });
   }
   return c.json({ ok: true, ...result.body });
+});
+
+// ─── Moderation (tasks + board) ───
+
+async function readReason(c: Context<AppEnv>): Promise<{ ok: true; reason: string | null } | { ok: false; res: Response }> {
+  const text = await c.req.text();
+  if (!text.trim()) return { ok: true, reason: null };
+  let body: unknown;
+  try { body = JSON.parse(text); } catch { return { ok: false, res: c.json({ error: 'bad_request', message: 'Invalid JSON body' }, 400) }; }
+  const parsed = ActionBodySchema.safeParse(body);
+  if (!parsed.success) return { ok: false, res: c.json({ error: 'bad_request', message: 'Validation failed', details: parsed.error.flatten() }, 400) };
+  return { ok: true, reason: parsed.data.reason ?? null };
+}
+
+admin.get('/admin/tasks', ownerSession, requireAdmin, async (c) => {
+  const out = await adminListTasks(c.get('db'), c.req.query('view'), c.req.query('limit'));
+  return c.json(out.body, out.status);
+});
+
+admin.post('/admin/tasks/:id/:action', ownerSession, requireAdmin, async (c) => {
+  const action = c.req.param('action');
+  if (!isModerationAction(action)) return c.json({ error: 'not_found', message: 'Not found' }, 404);
+  const body = await readReason(c);
+  if (!body.ok) return body.res;
+  const out = await adminTaskAction(c.get('db'), c.env, c.req.param('id'), action, body.reason, ownerIdOf(c) ?? 'owner', new Date().toISOString());
+  return c.json(out.body, out.status);
+});
+
+admin.get('/admin/board/posts', ownerSession, requireAdmin, async (c) => {
+  const out = await adminListPosts(c.get('db'), c.req.query('view'), c.req.query('limit'));
+  return c.json(out.body, out.status);
+});
+
+admin.post('/admin/board/posts/:id/:action', ownerSession, requireAdmin, async (c) => {
+  const action = c.req.param('action');
+  if (!isModerationAction(action)) return c.json({ error: 'not_found', message: 'Not found' }, 404);
+  const body = await readReason(c);
+  if (!body.ok) return body.res;
+  const out = await adminPostAction(c.get('db'), c.req.param('id'), action, body.reason, ownerIdOf(c) ?? 'owner', new Date().toISOString());
+  return c.json(out.body, out.status);
 });
 
 export default admin;

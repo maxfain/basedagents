@@ -29,15 +29,7 @@ import { sha256hex } from '../lib/action.js';
 import { runAction } from '../lib/ceremony.js';
 import { signBountyPayment, walletAvailable } from '../lib/wallet.js';
 import { useOwner } from '../state/session.js';
-import {
-  EscrowPill,
-  MAX_REVISIONS,
-  TaskReviewPills,
-  TaskStatusPill,
-  fmtDate,
-  isStaleError,
-  taskErrText,
-} from '../components/TaskBits.js';
+import { EscrowPill, MAX_REVISIONS, ModerationPill, TaskReviewPills, TaskStatusPill, fmtDate, isStaleError, taskErrText } from '../components/TaskBits.js';
 
 const MAX_NOTE = 2_000;
 
@@ -369,6 +361,7 @@ export default function TaskReview() {
           <h1>{task.title}</h1>
           <div className="card-meta">
             <TaskStatusPill task={task} />
+            <ModerationPill task={task} />
             <TaskReviewPills task={task} />
             {bounty && <span className="pill pill-money">{bounty.amount_display} {bounty.token}</span>}
             <EscrowPill task={task} />

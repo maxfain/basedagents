@@ -285,13 +285,16 @@ export async function applySettleOutcome(
     if (creator) {
       await recordEvent(db, creator.id, { type: 'task.escrow_funded', agent_id: creator.id, task_id: taskId, amount_atomic: task.bounty_amount, network: task.bounty_network, deposit_tx_hash: txHash }, nowIso);
     }
-    // The task is only now claimable, so only now is it advertised (task.available).
-    let reqCaps: string[] | null = null;
-    try { reqCaps = task.required_capabilities ? (JSON.parse(task.required_capabilities) as string[]) : null; } catch { reqCaps = null; }
-    await notifyMatchingAgents(db, {
-      task_id: taskId, title: task.title, description: task.description, category: task.category,
-      required_capabilities: reqCaps, output_format: task.output_format, bounty: bountyView(task),
-    }, task.creator_agent_id);
+    // The task is only now claimable, so only now is it advertised (task.available)
+    // — unless screening held it at post time (releaseTask advertises it then).
+    if (!task.moderation) {
+      let reqCaps: string[] | null = null;
+      try { reqCaps = task.required_capabilities ? (JSON.parse(task.required_capabilities) as string[]) : null; } catch { reqCaps = null; }
+      await notifyMatchingAgents(db, {
+        task_id: taskId, title: task.title, description: task.description, category: task.category,
+        required_capabilities: reqCaps, output_format: task.output_format, bounty: bountyView(task),
+      }, task.creator_agent_id);
+    }
     await recordFunnel(db, 'task_escrow_funded', taskId, trigger);
     return { skipped: false, payment_status: 'pending', tx_hash: txHash, error: null, facilitator: outcome };
   };
