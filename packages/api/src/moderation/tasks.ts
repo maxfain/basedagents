@@ -144,8 +144,9 @@ export type ReleaseOutcome =
  * (`auto_release_at`, `claim_expires_at`, `expires_at`), so a hold is
  * neutral for the parties. An `open` task is advertised again
  * (`task.available`), which also covers a task held at post time by
- * screening that never got its fan-out. Every report of the task is marked
- * reviewed, so the reports that caused a hold cannot cause the next one.
+ * screening that never got its fan-out. The release and the review of the
+ * task's reports are one transaction: the reports that caused a hold cannot
+ * cause the next one, and a release that lost to a concurrent one marks nothing.
  */
 export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, by: ModerationActor, nowIso: string): Promise<ReleaseOutcome> {
   const task = await loadTask(db, taskId);
@@ -156,20 +157,27 @@ export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, 
   const shift = (iso: string | null): string | null => (iso ? isoPlus(iso, pausedMs) : null);
   // The release IS the review of every report so far: they stop counting toward
   // the next automatic hold (reportTask), which needs three fresh distinct owners.
-  // Reviewed FIRST, then shown again: a report that lands between the two
-  // statements still finds a held task (404, nothing counted), and one that lands
-  // after the release counts only itself — the other order would let a report in
-  // that gap count the three old owners and undo the operator. If the release
-  // below then matches nothing (a concurrent release or removal won), the marks
-  // are exactly what that decision would have set.
-  await db.run('UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL', nowIso, taskId);
-  const res = await db.run(
-    `UPDATE tasks SET moderation = NULL, moderation_reason = NULL, moderated_at = NULL,
-       auto_release_at = ?, claim_expires_at = ?, expires_at = ?
-     WHERE task_id = ? AND moderation = 'held'`,
-    shift(task.auto_release_at), shift(task.claim_expires_at), shift(task.expires_at), taskId,
-  );
-  if (res.changes !== 1) return { ok: false, reason: 'not_held' };
+  // Both statements run in ONE transaction (db.batch), so no report can land
+  // between them: after the flip it would count the three old owners and undo
+  // the operator, before the marks it would be reviewed without ever counting.
+  // The flip names the hold this call read (`moderated_at IS ?`): once a
+  // concurrent release or removal has landed it matches nothing — even if three
+  // fresh reports held the task again meanwhile — and the marks are guarded by
+  // its row count (`changes() = 1`, the outbox idiom of events/service.ts), so a
+  // release that lost marks nothing and a report filed after the winner keeps counting.
+  const [flip] = await db.batch([
+    {
+      sql: `UPDATE tasks SET moderation = NULL, moderation_reason = NULL, moderated_at = NULL,
+              auto_release_at = ?, claim_expires_at = ?, expires_at = ?
+            WHERE task_id = ? AND moderation = 'held' AND moderated_at IS ?`,
+      params: [shift(task.auto_release_at), shift(task.claim_expires_at), shift(task.expires_at), taskId, task.moderated_at],
+    },
+    {
+      sql: 'UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL AND changes() = 1',
+      params: [nowIso, taskId],
+    },
+  ]);
+  if (flip.changes !== 1) return { ok: false, reason: 'not_held' };
   const released = (await loadTask(db, taskId)) ?? { ...task, moderation: null, moderation_reason: null, moderated_at: null };
   // The task counts again in the deliverer's record.
   if (released.claimed_by_agent_id) await recomputeReputation(db, released.claimed_by_agent_id);

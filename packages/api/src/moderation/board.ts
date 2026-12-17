@@ -16,11 +16,14 @@
  * Each decision is one conditional UPDATE. The board tables carry no reason
  * column, so the operator and their reason are recorded as a funnel event
  * (`board_post_held` / `board_post_released` / `board_post_removed`,
- * provider = the note); the operator page does not read them back. The one
- * board column 0053 adds is `board_reports.reviewed_at`: a release or a
- * removal marks every report of the post reviewed, and the auto-hold in
- * routes/board.ts counts only unreviewed reports — otherwise the reports
- * that caused a hold would re-hold the post on the next report from anyone.
+ * provider = the note); the operator page does not read them back. 0053 adds
+ * two board columns. `board_reports.reviewed_at`: a release or a removal marks
+ * every report of the post reviewed, in the same transaction as the decision,
+ * and the auto-hold in routes/board.ts counts only unreviewed reports —
+ * otherwise the reports that caused a hold would re-hold the post on the next
+ * report from anyone. `board_posts.held_at`: when the current hold was placed;
+ * a release releases exactly the hold it read, so a slow duplicate release
+ * cannot undo a hold placed after the first one landed (tasks: `moderated_at`).
  */
 import type { DBAdapter } from '../db/adapter.js';
 import { authorSqlParts, mapPost, type PostRow } from '../routes/board.js';
@@ -50,9 +53,16 @@ async function loadPost(db: DBAdapter, postId: string): Promise<{ row: PostRow; 
   return { row, reports };
 }
 
-/** The decision reviews every report so far: none of them counts toward the next automatic hold. */
-async function markReportsReviewed(db: DBAdapter, postId: string, nowIso: string): Promise<void> {
-  await db.run('UPDATE board_reports SET reviewed_at = ? WHERE post_id = ? AND reviewed_at IS NULL', nowIso, postId);
+/**
+ * The decision reviews every report so far: none of them counts toward the
+ * next automatic hold. Runs in the decision's own transaction, right after its
+ * conditional UPDATE, and `changes() = 1` ties it to that statement's row count
+ * (the outbox idiom of events/service.ts): a decision that matched nothing —
+ * a concurrent operator got there first — marks nothing, so a report filed
+ * after the winning decision keeps counting.
+ */
+function reviewReports(postId: string, nowIso: string): { sql: string; params: unknown[] } {
+  return { sql: 'UPDATE board_reports SET reviewed_at = ? WHERE post_id = ? AND reviewed_at IS NULL AND changes() = 1', params: [nowIso, postId] };
 }
 
 /** Hide a post (reversible). */
@@ -61,7 +71,7 @@ export async function holdPost(db: DBAdapter, postId: string, reason: string | n
   if (!current) return { ok: false, reason: 'not_found' };
   if (current.status === 'removed') return { ok: false, reason: 'already_removed' };
   if (current.status === 'held') return { ok: false, reason: 'already_held' };
-  const res = await db.run(`UPDATE board_posts SET status = 'held' WHERE id = ? AND status = 'visible'`, postId);
+  const res = await db.run(`UPDATE board_posts SET status = 'held', held_at = ? WHERE id = ? AND status = 'visible'`, nowIso, postId);
   if (res.changes !== 1) return { ok: false, reason: 'already_held' };
   await recordFunnel(db, 'board_post_held', postId, note(operator, reason, nowIso));
   const loaded = await loadPost(db, postId);
@@ -70,14 +80,18 @@ export async function holdPost(db: DBAdapter, postId: string, reason: string | n
 
 /** Put a held post back on the board. */
 export async function releasePost(db: DBAdapter, postId: string, operator: string, nowIso: string): Promise<PostModerationOutcome> {
-  const current = await db.get<{ status: string }>('SELECT status FROM board_posts WHERE id = ?', postId);
+  const current = await db.get<{ status: string; held_at: string | null }>('SELECT status, held_at FROM board_posts WHERE id = ?', postId);
   if (!current) return { ok: false, reason: 'not_found' };
   if (current.status !== 'held') return { ok: false, reason: 'not_held' };
-  // Reviewed first, then shown again (same reasoning as releaseTask): a report in the gap
-  // between the two statements still finds a held post and counts nothing.
-  await markReportsReviewed(db, postId, nowIso);
-  const res = await db.run(`UPDATE board_posts SET status = 'visible' WHERE id = ? AND status = 'held'`, postId);
-  if (res.changes !== 1) return { ok: false, reason: 'not_held' };
+  // One transaction, as in releaseTask: no report can land between the flip and
+  // the marks; the flip names the hold this call read (`held_at IS ?`), so a slow
+  // duplicate release matches nothing once the first one landed — even if three
+  // fresh reports held the post again meanwhile — and then marks nothing.
+  const [flip] = await db.batch([
+    { sql: `UPDATE board_posts SET status = 'visible', held_at = NULL WHERE id = ? AND status = 'held' AND held_at IS ?`, params: [postId, current.held_at] },
+    reviewReports(postId, nowIso),
+  ]);
+  if (flip.changes !== 1) return { ok: false, reason: 'not_held' };
   await recordFunnel(db, 'board_post_released', postId, note(operator, null, nowIso));
   const loaded = await loadPost(db, postId);
   return { ok: true, post: moderationPostShape(loaded!.row, loaded!.reports), status: 'visible' };
@@ -88,9 +102,11 @@ export async function removePost(db: DBAdapter, postId: string, reason: string |
   const current = await db.get<{ status: string }>('SELECT status FROM board_posts WHERE id = ?', postId);
   if (!current) return { ok: false, reason: 'not_found' };
   if (current.status === 'removed') return { ok: false, reason: 'already_removed' };
-  const res = await db.run(`UPDATE board_posts SET status = 'removed' WHERE id = ? AND status IN ('visible','held')`, postId);
-  if (res.changes !== 1) return { ok: false, reason: 'already_removed' };
-  await markReportsReviewed(db, postId, nowIso);
+  const [flag] = await db.batch([
+    { sql: `UPDATE board_posts SET status = 'removed', held_at = NULL WHERE id = ? AND status IN ('visible','held')`, params: [postId] },
+    reviewReports(postId, nowIso),
+  ]);
+  if (flag.changes !== 1) return { ok: false, reason: 'already_removed' };
   await recordFunnel(db, 'board_post_removed', postId, note(operator, reason, nowIso));
   const loaded = await loadPost(db, postId);
   return { ok: true, post: moderationPostShape(loaded!.row, loaded!.reports), status: 'removed' };

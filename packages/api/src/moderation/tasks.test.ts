@@ -383,25 +383,35 @@ describe('task moderation', () => {
       expect(row.moderation_reason).toBe('reports: 3 distinct certified owners reported it');
     });
 
-    it('a report racing the release cannot re-hold: the reports are reviewed before the task is shown again', async () => {
+    /** Intercept the release transaction (the batch that flips `moderation`) once; every other batch passes through. */
+    function onReleaseWrite(run: (write: () => Promise<{ changes: number }[]>) => Promise<{ changes: number }[]>): { spy: { mockRestore(): void }; fired: () => boolean } {
+      const realBatch = db.batch.bind(db);
+      let fired = false;
+      const spy = vi.spyOn(db, 'batch').mockImplementation(async (stmts) => {
+        if (fired || !stmts.some((s) => /SET moderation = NULL/.test(s.sql))) return realBatch(stmts);
+        fired = true;
+        return run(() => realBatch(stmts));
+      });
+      return { spy, fired: () => fired };
+    }
+
+    it('the release and the review of its reports are one write: a report the instant before finds a held task, one the instant after counts alone', async () => {
       await installControlTables();
       const { taskId } = await createTask();
       for (const kp of [await certifiedAgent(), await certifiedAgent(), await certifiedAgent()]) await report(kp, taskId);
       expect((await loadTask(db, taskId))!.moderation).toBe('held');
-      const racer = await certifiedAgent();
+      const early = await certifiedAgent();
+      const late = await certifiedAgent();
 
-      // Interleave: the instant the release UPDATE lands (the task is visible again,
-      // the operator's own statements not yet finished), a fresh certified report
-      // arrives. Were the reports marked reviewed AFTER that statement, this report
-      // would count the three old owners and hold the task the operator just cleared.
-      const realRun = db.run.bind(db);
-      let fired = false;
-      const spy = vi.spyOn(db, 'run').mockImplementation(async (sql: string, ...params: unknown[]) => {
-        const res = await realRun(sql, ...params);
-        if (!fired && /SET moderation = NULL/.test(sql)) {
-          fired = true;
-          expect(await reportTask(db, ENV, taskId, racer.agentId, 'racing', new Date().toISOString())).toMatchObject({ ok: true, duplicate: false, held: false });
-        }
+      // Were the flip and the marks two statements, a report between them would
+      // either count the three old owners and re-hold the task the operator just
+      // cleared (marks after) or be marked reviewed without ever counting (marks
+      // before). In one transaction there is no between: just before, the task is
+      // still hidden; just after, the report counts alone.
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        expect(await reportTask(db, ENV, taskId, early.agentId, 'early', new Date().toISOString())).toEqual({ ok: false, reason: 'not_found' });
+        const res = await write();
+        expect(await reportTask(db, ENV, taskId, late.agentId, 'late', new Date().toISOString())).toEqual({ ok: true, duplicate: false, held: false });
         return res;
       });
       try {
@@ -409,13 +419,84 @@ describe('task moderation', () => {
       } finally {
         spy.mockRestore();
       }
-      expect(fired).toBe(true);
+      expect(fired()).toBe(true);
       const row = (await loadTask(db, taskId))!;
       expect(row.moderation).toBeNull();
       expect(row.report_count).toBe(4);
-      // Only the racing report still counts toward the next hold.
+      // Only the late report still counts toward the next hold.
       const unreviewed = await db.all<{ reporter_agent_id: string }>('SELECT reporter_agent_id FROM task_reports WHERE task_id = ? AND reviewed_at IS NULL', taskId);
-      expect(unreviewed.map((r) => r.reporter_agent_id)).toEqual([racer.agentId]);
+      expect(unreviewed.map((r) => r.reporter_agent_id)).toEqual([late.agentId]);
+    });
+
+    it('of two overlapping releases only the first marks reports: a report filed after it stays fresh for the loser', async () => {
+      await installControlTables();
+      const { taskId } = await createTask();
+      await claim(worker, taskId);
+      const before = (await loadTask(db, taskId))!;
+      const a = await certifiedAgent();
+      const b = await certifiedAgent();
+      await report(a, taskId);
+      await report(b, taskId);
+      const t0 = '2026-12-15T10:00:00.000Z';
+      expect((await holdTask(db, ENV, taskId, 'looking', OPERATOR, t0)).ok).toBe(true);
+      const fresh = await certifiedAgent();
+
+      // Two operators release at once: both read the held task; the first write
+      // lands, a fresh report comes in, and only then does the slower call write.
+      const t1 = '2026-12-15T10:30:00.000Z';
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        expect((await releaseTask(db, ENV, taskId, OPERATOR, t1)).ok).toBe(true);
+        expect(await reportTask(db, ENV, taskId, fresh.agentId, 'fresh', t1)).toEqual({ ok: true, duplicate: false, held: false });
+        return write();
+      });
+      let loser: unknown;
+      try {
+        loser = await releaseTask(db, ENV, taskId, { kind: 'operator', id: 'ow_op2' }, '2026-12-15T12:00:00.000Z');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired()).toBe(true);
+      expect(loser).toEqual({ ok: false, reason: 'not_held' });
+      const after = (await loadTask(db, taskId))!;
+      expect(after.moderation).toBeNull();
+      // The winner's half hour on hold, not the loser's two hours.
+      expect(after.claim_expires_at).toBe(isoPlus(before.claim_expires_at!, 30 * 60_000));
+      const rows = await db.all<{ reporter_agent_id: string; reviewed_at: string | null }>('SELECT reporter_agent_id, reviewed_at FROM task_reports WHERE task_id = ?', taskId);
+      expect(rows.filter((r) => r.reviewed_at !== null).map((r) => r.reporter_agent_id).sort()).toEqual([a.agentId, b.agentId].sort());
+      expect(rows.filter((r) => r.reviewed_at === null).map((r) => r.reporter_agent_id)).toEqual([fresh.agentId]);
+      // The fresh report still counts: two more fresh owners hold the task again.
+      await report(await certifiedAgent(), taskId);
+      expect((await loadTask(db, taskId))!.moderation).toBeNull();
+      await report(await certifiedAgent(), taskId);
+      expect((await loadTask(db, taskId))!.moderation).toBe('held');
+    });
+
+    it('a slow duplicate release cannot undo a hold placed after the first one landed', async () => {
+      await installControlTables();
+      const { taskId } = await createTask();
+      const t0 = '2026-12-15T10:00:00.000Z';
+      expect((await holdTask(db, ENV, taskId, 'first look', OPERATOR, t0)).ok).toBe(true);
+
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        // The first release lands; three fresh certified owners then hold the task again.
+        expect((await releaseTask(db, ENV, taskId, OPERATOR, '2026-12-15T10:30:00.000Z')).ok).toBe(true);
+        for (const kp of [await certifiedAgent(), await certifiedAgent(), await certifiedAgent()]) expect((await report(kp, taskId)).data).toEqual({ ok: true });
+        expect((await loadTask(db, taskId))!.moderation).toBe('held');
+        return write();
+      });
+      let loser: unknown;
+      try {
+        loser = await releaseTask(db, ENV, taskId, { kind: 'operator', id: 'ow_op2' }, '2026-12-15T11:00:00.000Z');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired()).toBe(true);
+      expect(loser).toEqual({ ok: false, reason: 'not_held' });
+      const row = (await loadTask(db, taskId))!;
+      expect(row.moderation).toBe('held');
+      expect(row.moderation_reason).toBe('reports: 3 distinct certified owners reported it');
+      // The new hold's reports are untouched: all three still count.
+      expect(await db.get('SELECT COUNT(*) AS n FROM task_reports WHERE task_id = ? AND reviewed_at IS NULL', taskId)).toEqual({ n: 3 });
     });
 
     it('three agents of ONE owner do not hold (sybil agents are one owner)', async () => {

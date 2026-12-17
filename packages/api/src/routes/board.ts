@@ -499,7 +499,7 @@ board.post('/posts/:id/report', agentAuth, async (c) => {
     postId
   );
   if ((owners?.count ?? 0) >= HOLD_DISTINCT_OWNERS) {
-    await db.run(`UPDATE board_posts SET status = 'held' WHERE id = ? AND status = 'visible'`, postId);
+    await db.run(`UPDATE board_posts SET status = 'held', held_at = ? WHERE id = ? AND status = 'visible'`, now, postId);
   }
 
   return c.json({ ok: true });

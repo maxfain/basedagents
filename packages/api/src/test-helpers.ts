@@ -155,6 +155,7 @@ ALTER TABLE tasks ADD COLUMN report_count INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_tasks_moderation ON tasks(moderation) WHERE moderation IS NOT NULL;
 CREATE TABLE IF NOT EXISTS task_reports (task_id TEXT NOT NULL REFERENCES tasks(task_id), reporter_agent_id TEXT NOT NULL, reporter_owner_id TEXT, reason TEXT, created_at TEXT NOT NULL, reviewed_at TEXT, PRIMARY KEY (task_id, reporter_agent_id));
 ALTER TABLE board_reports ADD COLUMN reviewed_at TEXT;
+ALTER TABLE board_posts ADD COLUMN held_at TEXT;
 ALTER TABLE agents ADD COLUMN reputation_recomputed_at TEXT;
 CREATE TABLE IF NOT EXISTS mcp_installations (installation_id TEXT PRIMARY KEY, first_observed_at TEXT NOT NULL, source_at_first_observation TEXT NOT NULL DEFAULT 'unknown', campaign_at_first_observation TEXT NOT NULL DEFAULT '', method_at_first_observation TEXT NOT NULL DEFAULT 'unknown', first_known_source TEXT, first_known_campaign TEXT, first_known_source_at TEXT, first_known_method TEXT, latest_source TEXT NOT NULL DEFAULT '', latest_campaign TEXT NOT NULL DEFAULT '', latest_source_at TEXT NOT NULL DEFAULT '', acquisition_id TEXT NOT NULL DEFAULT '', interface TEXT NOT NULL DEFAULT '', client_name TEXT NOT NULL DEFAULT '', client_version TEXT NOT NULL DEFAULT '', mcp_version TEXT NOT NULL DEFAULT '', last_seen_day TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_mcp_inst_first ON mcp_installations(first_observed_at);

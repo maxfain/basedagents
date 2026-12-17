@@ -80,11 +80,14 @@ describe(`migration ${FILE_0053}`, () => {
     const db = dbBefore(FILE_0053);
     for (const col of MODERATION_COLUMNS) expect(columnNames(db, 'tasks')).not.toContain(col);
     expect(columnNames(db, 'board_reports')).not.toContain('reviewed_at');
+    expect(columnNames(db, 'board_posts')).not.toContain('held_at');
     expect(() => applyMigrations(db, [FILE_0053])).not.toThrow();
     for (const col of MODERATION_COLUMNS) expect(columnNames(db, 'tasks')).toContain(col);
     expect(columnNames(db, 'task_reports')).toEqual(REPORT_COLUMNS);
     // The board's reports learn the same "reviewed" marker (a released post must not be re-held by its old reports).
     expect(columnNames(db, 'board_reports')).toContain('reviewed_at');
+    // ... and its posts the moment of the current hold (a release names the hold it read).
+    expect(columnNames(db, 'board_posts')).toContain('held_at');
     const idx = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_moderation'`).get();
     expect(idx).toBeTruthy();
   });
@@ -125,6 +128,7 @@ describe(`migration ${FILE_0053}`, () => {
     expect(columnNames(test, 'task_reports')).toEqual(REPORT_COLUMNS);
     for (const h of [chain, test]) {
       expect(columnNames(h, 'board_reports')).toContain('reviewed_at');
+      expect(columnNames(h, 'board_posts')).toContain('held_at');
       expect(columnNames(h, 'agents')).toContain('reputation_recomputed_at');
     }
   });

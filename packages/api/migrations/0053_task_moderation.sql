@@ -53,3 +53,10 @@ CREATE TABLE IF NOT EXISTS task_reports (
   PRIMARY KEY (task_id, reporter_agent_id)
 );
 ALTER TABLE board_reports ADD COLUMN reviewed_at TEXT;
+--
+-- held_at: when the current hold of a post was placed (NULL unless held; set
+-- by the auto-hold in routes/board.ts and by the operator's hold, cleared by
+-- release and removal). A release releases exactly the hold it read
+-- (`held_at IS ?`), so a slow duplicate release cannot undo a hold placed
+-- after the first one landed. Tasks carry `moderated_at` for the same purpose.
+ALTER TABLE board_posts ADD COLUMN held_at TEXT;
