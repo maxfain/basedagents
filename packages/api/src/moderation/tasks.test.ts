@@ -7,7 +7,7 @@
  * creates a scam task on hold; a bare-URL title is refused; a creator with an
  * overdue sign-at-accept bounty cannot declare another one.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -381,6 +381,41 @@ describe('task moderation', () => {
       row = (await loadTask(db, taskId))!;
       expect(row.moderation).toBe('held');
       expect(row.moderation_reason).toBe('reports: 3 distinct certified owners reported it');
+    });
+
+    it('a report racing the release cannot re-hold: the reports are reviewed before the task is shown again', async () => {
+      await installControlTables();
+      const { taskId } = await createTask();
+      for (const kp of [await certifiedAgent(), await certifiedAgent(), await certifiedAgent()]) await report(kp, taskId);
+      expect((await loadTask(db, taskId))!.moderation).toBe('held');
+      const racer = await certifiedAgent();
+
+      // Interleave: the instant the release UPDATE lands (the task is visible again,
+      // the operator's own statements not yet finished), a fresh certified report
+      // arrives. Were the reports marked reviewed AFTER that statement, this report
+      // would count the three old owners and hold the task the operator just cleared.
+      const realRun = db.run.bind(db);
+      let fired = false;
+      const spy = vi.spyOn(db, 'run').mockImplementation(async (sql: string, ...params: unknown[]) => {
+        const res = await realRun(sql, ...params);
+        if (!fired && /SET moderation = NULL/.test(sql)) {
+          fired = true;
+          expect(await reportTask(db, ENV, taskId, racer.agentId, 'racing', new Date().toISOString())).toMatchObject({ ok: true, duplicate: false, held: false });
+        }
+        return res;
+      });
+      try {
+        expect((await releaseTask(db, ENV, taskId, OPERATOR, new Date().toISOString())).ok).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired).toBe(true);
+      const row = (await loadTask(db, taskId))!;
+      expect(row.moderation).toBeNull();
+      expect(row.report_count).toBe(4);
+      // Only the racing report still counts toward the next hold.
+      const unreviewed = await db.all<{ reporter_agent_id: string }>('SELECT reporter_agent_id FROM task_reports WHERE task_id = ? AND reviewed_at IS NULL', taskId);
+      expect(unreviewed.map((r) => r.reporter_agent_id)).toEqual([racer.agentId]);
     });
 
     it('three agents of ONE owner do not hold (sybil agents are one owner)', async () => {

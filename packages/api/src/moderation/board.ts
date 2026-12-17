@@ -73,9 +73,11 @@ export async function releasePost(db: DBAdapter, postId: string, operator: strin
   const current = await db.get<{ status: string }>('SELECT status FROM board_posts WHERE id = ?', postId);
   if (!current) return { ok: false, reason: 'not_found' };
   if (current.status !== 'held') return { ok: false, reason: 'not_held' };
+  // Reviewed first, then shown again (same reasoning as releaseTask): a report in the gap
+  // between the two statements still finds a held post and counts nothing.
+  await markReportsReviewed(db, postId, nowIso);
   const res = await db.run(`UPDATE board_posts SET status = 'visible' WHERE id = ? AND status = 'held'`, postId);
   if (res.changes !== 1) return { ok: false, reason: 'not_held' };
-  await markReportsReviewed(db, postId, nowIso);
   await recordFunnel(db, 'board_post_released', postId, note(operator, null, nowIso));
   const loaded = await loadPost(db, postId);
   return { ok: true, post: moderationPostShape(loaded!.row, loaded!.reports), status: 'visible' };

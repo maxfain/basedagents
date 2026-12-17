@@ -154,6 +154,15 @@ export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, 
   const heldAt = task.moderated_at ? Date.parse(task.moderated_at) : NaN;
   const pausedMs = Number.isFinite(heldAt) ? Math.max(0, Date.parse(nowIso) - heldAt) : 0;
   const shift = (iso: string | null): string | null => (iso ? isoPlus(iso, pausedMs) : null);
+  // The release IS the review of every report so far: they stop counting toward
+  // the next automatic hold (reportTask), which needs three fresh distinct owners.
+  // Reviewed FIRST, then shown again: a report that lands between the two
+  // statements still finds a held task (404, nothing counted), and one that lands
+  // after the release counts only itself — the other order would let a report in
+  // that gap count the three old owners and undo the operator. If the release
+  // below then matches nothing (a concurrent release or removal won), the marks
+  // are exactly what that decision would have set.
+  await db.run('UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL', nowIso, taskId);
   const res = await db.run(
     `UPDATE tasks SET moderation = NULL, moderation_reason = NULL, moderated_at = NULL,
        auto_release_at = ?, claim_expires_at = ?, expires_at = ?
@@ -161,9 +170,6 @@ export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, 
     shift(task.auto_release_at), shift(task.claim_expires_at), shift(task.expires_at), taskId,
   );
   if (res.changes !== 1) return { ok: false, reason: 'not_held' };
-  // The release IS the review of every report so far: they stop counting toward
-  // the next automatic hold (reportTask), which needs three fresh distinct owners.
-  await db.run('UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL', nowIso, taskId);
   const released = (await loadTask(db, taskId)) ?? { ...task, moderation: null, moderation_reason: null, moderated_at: null };
   // The task counts again in the deliverer's record.
   if (released.claimed_by_agent_id) await recomputeReputation(db, released.claimed_by_agent_id);

@@ -299,6 +299,36 @@ describe('Board moderation + delivery', () => {
       expect(await postStatus('post_cleared')).toBe('held');
     });
 
+    it('a report racing the release cannot re-hold: the reports are reviewed before the post is shown again', async () => {
+      await installControlTables();
+      await insertPost('post_race', agent.agentId);
+      for (let i = 0; i < 3; i++) await report((await certifiedReporter()).kp, 'post_race');
+      expect(await postStatus('post_race')).toBe('held');
+      const racer = await certifiedReporter();
+
+      // The instant the post is visible again, a fresh certified report comes in
+      // through the route. With the reports reviewed first it counts alone.
+      const realRun = db.run.bind(db);
+      let fired = false;
+      const spy = vi.spyOn(db, 'run').mockImplementation(async (sql: string, ...params: unknown[]) => {
+        const res = await realRun(sql, ...params);
+        if (!fired && /SET status = 'visible'/.test(sql)) {
+          fired = true;
+          expect((await report(racer.kp, 'post_race')).status).toBe(200);
+        }
+        return res;
+      });
+      try {
+        expect((await releasePost(db, 'post_race', 'ow_admin', new Date().toISOString())).ok).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired).toBe(true);
+      expect(await postStatus('post_race')).toBe('visible');
+      const unreviewed = await db.all<{ reporter_agent_id: string }>(`SELECT reporter_agent_id FROM board_reports WHERE post_id = 'post_race' AND reviewed_at IS NULL`);
+      expect(unreviewed.map((r) => r.reporter_agent_id)).toEqual([racer.kp.agentId]);
+    });
+
     it('owner attribution survives later revocation — stored at report time, not recounted live', async () => {
       await installControlTables();
       await insertPost('post_rev1', agent.agentId);
