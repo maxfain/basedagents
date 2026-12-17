@@ -148,6 +148,15 @@ ALTER TABLE tasks ADD COLUMN creator_wallet TEXT CHECK (creator_kind <> 'wallet'
 ALTER TABLE tasks ADD COLUMN manage_token_hash TEXT;
 CREATE INDEX IF NOT EXISTS idx_tasks_creator_wallet ON tasks(creator_wallet) WHERE creator_wallet IS NOT NULL;
 CREATE TABLE IF NOT EXISTS wallet_action_nonces (nonce TEXT PRIMARY KEY, task_id TEXT NOT NULL, wallet TEXT NOT NULL, action TEXT NOT NULL, used_at TEXT NOT NULL);
+ALTER TABLE tasks ADD COLUMN moderation TEXT CHECK (moderation IS NULL OR moderation IN ('held','removed'));
+ALTER TABLE tasks ADD COLUMN moderation_reason TEXT;
+ALTER TABLE tasks ADD COLUMN moderated_at TEXT;
+ALTER TABLE tasks ADD COLUMN report_count INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_tasks_moderation ON tasks(moderation) WHERE moderation IS NOT NULL;
+CREATE TABLE IF NOT EXISTS task_reports (task_id TEXT NOT NULL REFERENCES tasks(task_id), reporter_agent_id TEXT NOT NULL, reporter_owner_id TEXT, reason TEXT, created_at TEXT NOT NULL, reviewed_at TEXT, PRIMARY KEY (task_id, reporter_agent_id));
+ALTER TABLE board_reports ADD COLUMN reviewed_at TEXT;
+ALTER TABLE board_posts ADD COLUMN held_at TEXT;
+ALTER TABLE agents ADD COLUMN reputation_recomputed_at TEXT;
 CREATE TABLE IF NOT EXISTS mcp_installations (installation_id TEXT PRIMARY KEY, first_observed_at TEXT NOT NULL, source_at_first_observation TEXT NOT NULL DEFAULT 'unknown', campaign_at_first_observation TEXT NOT NULL DEFAULT '', method_at_first_observation TEXT NOT NULL DEFAULT 'unknown', first_known_source TEXT, first_known_campaign TEXT, first_known_source_at TEXT, first_known_method TEXT, latest_source TEXT NOT NULL DEFAULT '', latest_campaign TEXT NOT NULL DEFAULT '', latest_source_at TEXT NOT NULL DEFAULT '', acquisition_id TEXT NOT NULL DEFAULT '', interface TEXT NOT NULL DEFAULT '', client_name TEXT NOT NULL DEFAULT '', client_version TEXT NOT NULL DEFAULT '', mcp_version TEXT NOT NULL DEFAULT '', last_seen_day TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_mcp_inst_first ON mcp_installations(first_observed_at);
 CREATE TABLE IF NOT EXISTS acquisition_touches (id TEXT PRIMARY KEY, installation_id TEXT NOT NULL, source TEXT NOT NULL, campaign TEXT NOT NULL DEFAULT '', acquisition_id TEXT NOT NULL DEFAULT '', method TEXT NOT NULL, interface TEXT NOT NULL DEFAULT '', observed_at TEXT NOT NULL);

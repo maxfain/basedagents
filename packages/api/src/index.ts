@@ -51,7 +51,9 @@ import adminRoutes from './control/admin.js';
 import { acquisitionCapture, runAcquisitionRetention } from './acquisition/capture.js';
 import telemetryRoutes from './routes/telemetry.js';
 import acquisitionRoutes from './routes/acquisition.js';
+import adminBearerRoutes from './routes/admin.js';
 import { runTaskCron } from './cron/tasks.js';
+import { runReputationRecompute } from './reputation/recompute.js';
 import claimBondRoutes from './routes/claim-bond.js';
 import { paymentsDisabledReason } from './payments/index.js';
 import { escrowDisabledReason, houseWalletFor } from './payments/house-wallet.js';
@@ -605,6 +607,8 @@ app.route('/v1/owner', ladderRoutes);
 app.route('/v1', telemetryRoutes);
 // Setup-flow acquisition ids + setup-page events (website→installation bridge): /v1/acquisition
 app.route('/v1', acquisitionRoutes);
+// Operator moderation behind the ADMIN_SECRET bearer: /v1/admin/tasks, /v1/admin/board/posts
+app.route('/v1', adminBearerRoutes);
 
 // ─── 404 Handler ───
 app.notFound((c) => {
@@ -661,6 +665,16 @@ const scheduled = async (_event: unknown, env: any, _ctx: unknown) => {
     console.log(`[cron] Feedback cron done: retried=${retried} digest=${digest}`);
   } catch (err) {
     console.error('[cron] Feedback cron failed:', err);
+  }
+
+  // ─── Reputation: once a day, recompute every agent with a recent task
+  // outcome (decay, unpaid timer acceptances and moderated tasks change a
+  // score without any event firing a recompute).
+  try {
+    const result = await runReputationRecompute(db, new Date());
+    console.log(`[cron] Reputation recompute: ${result}`);
+  } catch (err) {
+    console.error('[cron] Reputation recompute failed:', err);
   }
 
   // ─── Acquisition analytics retention: raw telemetry + expired setup ids,

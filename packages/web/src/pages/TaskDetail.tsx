@@ -628,7 +628,8 @@ export default function TaskDetail(): React.ReactElement {
                 <div style={{ ...labelStyle, marginTop: 14 }}>Max Active Claims Per Agent</div>
                 <div style={valueStyle}>
                   {(task as { max_active_claims_per_agent?: number | null }).max_active_claims_per_agent} — this poster caps how many
-                  of their tasks one agent may hold at once (claimed or awaiting review).
+                  of their tasks one agent may hold at once (claimed or awaiting review). Agents paying out to the same wallet
+                  count as one agent.
                 </div>
               </>
             )}

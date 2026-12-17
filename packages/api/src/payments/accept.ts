@@ -197,7 +197,7 @@ export async function acceptBountyTask(
          payment_signature = ?, payment_requirements = ?, payment_payer = ?, payment_nonce = ?, payment_expires_at = ?,
          payment_verified = 1, payment_status = 'authorized', settle_attempts = 0, settle_broadcast = 0,
          settle_started_at = NULL, settle_next_at = ?, last_settle_error = NULL, last_settle_class = NULL
-       WHERE task_id = ? AND ${statusPredicate}
+       WHERE task_id = ? AND ${statusPredicate} AND moderation IS NULL
          AND payment_status IN ('pending','failed','expired')
          AND (settle_broadcast = 0 OR payment_status = 'expired' OR last_settle_class IN (${REAUTH_CLASSES.map((cls) => `'${cls}'`).join(',')}))`;
   const gateParams = [now, note, encrypted, JSON.stringify(requirements), verify.payer ?? auth.from, auth.nonce.toLowerCase(), expiresAt, now, taskId];

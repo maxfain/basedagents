@@ -119,6 +119,14 @@ export interface TaskRow {
   escrow_released_at: string | null;
   escrow_refund_tx_hash: string | null;
   escrow_refunded_at: string | null;
+  // ─── Moderation (0053) — see moderation/tasks.ts ───
+  /** NULL = visible; 'held' = hidden from public reads and frozen (timers paused); 'removed' = taken down for good. */
+  moderation: 'held' | 'removed' | null;
+  /** Why, prefixed with who decided (`operator <id>:`, `screening:`, `reports:`). Shown to the poster, never on public reads (a moderated task is not public). */
+  moderation_reason: string | null;
+  moderated_at: string | null;
+  /** Denormalized total of task_reports rows — the operator's triage signal; the auto-hold counts DISTINCT certified owners instead. Never public. */
+  report_count: number;
 }
 
 /**
@@ -188,6 +196,8 @@ const PRIVATE_COLUMNS = new Set([
   'payment_signature', 'payment_requirements', 'payment_payer', 'payment_nonce', 'creator_owner_id', 'manage_token_hash',
   'creator_assertion_id', 'review_assertion_id',
   'settle_attempts', 'settle_broadcast', 'settle_started_at', 'settle_next_at', 'last_settle_class',
+  // moderation (0053): the report tally is the operator's, not the mob's (no progress oracle)
+  'report_count',
   // escrow bookkeeping folded into `escrow` by publicTaskShape (the buyer's refund address stays private)
   'escrow_status', 'escrow_leg', 'escrow_leg_attempts', 'escrow_wallet', 'escrow_deposit_payer', 'escrow_deposit_nonce',
   'escrow_deposit_tx_hash', 'escrow_funded_at', 'escrow_release_tx_hash', 'escrow_released_at',
@@ -339,7 +349,8 @@ export async function recomputeReputation(db: DBAdapter, agentId: string | null 
   if (!agentId) return;
   try {
     const rep = await computeReputation(agentId, db);
-    await db.run('UPDATE agents SET reputation_score = ? WHERE id = ?', rep.final_score, agentId);
+    // reputation_recomputed_at (0055) orders the daily job: never-recomputed and stalest agents first.
+    await db.run('UPDATE agents SET reputation_score = ?, reputation_recomputed_at = ? WHERE id = ?', rep.final_score, new Date().toISOString(), agentId);
   } catch {
     // best-effort
   }
@@ -409,9 +420,10 @@ export function escrowView(t: TaskRow): EscrowView | null {
  * deposit has settled, and never past its open window (the claim gate refuses
  * a lapsed task before the sweep marks it, so the shown value must agree).
  */
-export function claimable(t: Pick<TaskRow, 'status' | 'escrow' | 'escrow_status'> & { expires_at?: string | null }): boolean {
+export function claimable(t: Pick<TaskRow, 'status' | 'escrow' | 'escrow_status'> & { expires_at?: string | null; moderation?: string | null }): boolean {
   return t.status === 'open' && (!t.escrow || t.escrow_status === 'funded')
-    && (!t.expires_at || t.expires_at > new Date().toISOString());
+    && (!t.expires_at || t.expires_at > new Date().toISOString())
+    && !t.moderation;
 }
 
 /** The public shape of a task row: internals stripped, derived fields added. */
@@ -496,6 +508,21 @@ export function paymentView(t: TaskRow): Record<string, unknown> {
 export interface GateNotify { recipientAgentId: string | null; event: WebhookEvent | null }
 
 /**
+ * Claim-gate fragments (correlated to the row being claimed, aliased `tasks`).
+ * `SAME_CREATOR_SQL(p)`: row p was posted by the same creator — agent, owner or
+ * paying wallet. `SAME_CLAIMER_SQL(p, pa)`: row p is claimed by the claiming
+ * agent (`?`) or by an agent whose payout wallet is the claimer's (`?`); `pa`
+ * is the LEFT JOINed agents row of p's claimer. Two params each use.
+ */
+export const SAME_CREATOR_SQL = (p: string): string =>
+  `((tasks.creator_agent_id IS NOT NULL AND ${p}.creator_agent_id = tasks.creator_agent_id)
+    OR (tasks.creator_owner_id IS NOT NULL AND ${p}.creator_owner_id = tasks.creator_owner_id)
+    OR (tasks.creator_wallet IS NOT NULL AND ${p}.creator_wallet = tasks.creator_wallet))`;
+export const SAME_CLAIMER_SQL = (p: string, pa: string): string =>
+  `(${p}.claimed_by_agent_id = ? OR (${pa}.wallet_address IS NOT NULL
+      AND LOWER(${pa}.wallet_address) = (SELECT LOWER(wallet_address) FROM agents WHERE id = ?)))`;
+
+/**
  * T2: open → claimed. The creator can never claim their own task. Arms the
  * claim-delivery timer. When the task is restricted (task_claim_allowlist has
  * rows for it), only a listed agent wins the gate — checked inside the same
@@ -520,13 +547,29 @@ export async function claimGate(db: DBAdapter, taskId: string, agentId: string, 
   const budget = (await claimBudget(db, env, agentId)).budget;
   const budgetPredicate =
     ` AND (SELECT COUNT(*) FROM tasks b WHERE b.claimed_by_agent_id = ? AND b.status = 'claimed') < ?`;
+  // The campaign cap counts the claimer AND every agent paying out to the same
+  // wallet (sybil agents sharing one payout address are one claimer): ten
+  // identical 0.25-USDC tasks capped at one per agent were each taken by a
+  // different agent paying to the same two wallets. An agent with no wallet
+  // matches itself only (the subquery is NULL, and `= NULL` is never true).
   const campaignPredicate =
     ` AND (tasks.max_active_claims_per_agent IS NULL OR (
-         SELECT COUNT(*) FROM tasks p WHERE p.claimed_by_agent_id = ?
+         SELECT COUNT(*) FROM tasks p LEFT JOIN agents pa ON pa.id = p.claimed_by_agent_id
+         WHERE ${SAME_CLAIMER_SQL('p', 'pa')}
            AND p.status IN ('claimed','submitted')
-           AND ((tasks.creator_agent_id IS NOT NULL AND p.creator_agent_id = tasks.creator_agent_id)
-             OR (tasks.creator_owner_id IS NOT NULL AND p.creator_owner_id = tasks.creator_owner_id))
+           AND ${SAME_CREATOR_SQL('p')}
        ) < tasks.max_active_claims_per_agent)`;
+  // Identical copies from one poster are slots: one agent (or wallet) takes
+  // one copy, unless the poster explicitly allowed more with
+  // max_active_claims_per_agent >= 2. Counted through acceptance, so a quick
+  // junk-deliver on copy #1 does not free copy #2 (moderated copies excluded).
+  const batchPredicate =
+    ` AND (COALESCE(tasks.max_active_claims_per_agent, 1) >= 2 OR NOT EXISTS (
+         SELECT 1 FROM tasks d LEFT JOIN agents da ON da.id = d.claimed_by_agent_id
+         WHERE d.task_id <> tasks.task_id AND d.title = tasks.title AND d.description = tasks.description
+           AND d.moderation IS NULL AND d.status IN ('claimed','submitted')
+           AND ${SAME_CREATOR_SQL('d')}
+           AND ${SAME_CLAIMER_SQL('d', 'da')}))`;
   // Capital at risk for BOUNTY claims: one bonded bondPerSlotAtomic backs one
   // concurrent bounty claim, occupied through claimed AND submitted (so a
   // junk-submit does not free the slot — only acceptance or resolution does).
@@ -543,14 +586,16 @@ export async function claimGate(db: DBAdapter, taskId: string, agentId: string, 
   const expiresAt = isoPlus(nowIso, claimWindowMsForBounty(task?.bounty_amount ?? null));
   const params: unknown[] = [agentId, nowIso, expiresAt, acceptorSig, taskId, agentId, nowIso];
   if (restrictable) params.push(agentId);
-  params.push(agentId, budget, agentId);
+  params.push(agentId, budget);
+  params.push(agentId, agentId); // campaign: SAME_CLAIMER_SQL
+  params.push(agentId, agentId); // batch: SAME_CLAIMER_SQL
   if (bondPredicate) params.push(agentId, agentId, cfg.bondPerSlotAtomic);
   return gateWithEvent(db, {
     sql: `UPDATE tasks SET claimed_by_agent_id = ?, status = 'claimed', claimed_at = ?, claim_expires_at = ?, acceptor_signature = ?
-     WHERE task_id = ? AND status = 'open' AND claimed_by_agent_id IS NULL
+     WHERE task_id = ? AND status = 'open' AND claimed_by_agent_id IS NULL AND moderation IS NULL
        AND (creator_agent_id IS NULL OR creator_agent_id <> ?)
        AND (escrow = 0 OR escrow_status = 'funded')
-       AND (expires_at IS NULL OR expires_at > ?)${allowlistPredicate}${budgetPredicate}${campaignPredicate}${bondPredicate}`,
+       AND (expires_at IS NULL OR expires_at > ?)${allowlistPredicate}${budgetPredicate}${campaignPredicate}${batchPredicate}${bondPredicate}`,
     params,
   }, notify?.recipientAgentId ?? null, notify?.event ?? null, nowIso);
 }
@@ -559,7 +604,7 @@ export async function claimGate(db: DBAdapter, taskId: string, agentId: string, 
 export async function deliverGate(db: DBAdapter, taskId: string, agentId: string, nowIso: string, notify?: GateNotify): Promise<boolean> {
   return gateWithEvent(db, {
     sql: `UPDATE tasks SET status = 'submitted', submitted_at = ?, auto_release_at = ?, claim_expires_at = NULL
-     WHERE task_id = ? AND status = 'claimed' AND claimed_by_agent_id = ?`,
+     WHERE task_id = ? AND status = 'claimed' AND claimed_by_agent_id = ? AND moderation IS NULL`,
     params: [nowIso, isoPlus(nowIso, REVIEW_WINDOW_MS), taskId, agentId],
   }, notify?.recipientAgentId ?? null, notify?.event ?? null, nowIso);
 }
@@ -571,7 +616,7 @@ export async function acceptUnpaidGate(
   const res = await db.run(
     `UPDATE tasks SET status = 'verified', verified_at = ?, accepted_by = 'creator',
        review_note = COALESCE(?, review_note), review_assertion_id = ?, auto_release_at = NULL
-     WHERE task_id = ? AND status = 'submitted'`,
+     WHERE task_id = ? AND status = 'submitted' AND moderation IS NULL`,
     nowIso, note, assertionId, taskId,
   );
   return res.changes === 1;
@@ -585,7 +630,7 @@ export async function acceptUnpaidGate(
 export async function autoAcceptGate(db: DBAdapter, taskId: string, nowIso: string): Promise<boolean> {
   const res = await db.run(
     `UPDATE tasks SET status = 'verified', verified_at = ?, accepted_by = 'auto', auto_release_at = NULL
-     WHERE task_id = ? AND status = 'submitted' AND disputed_at IS NULL
+     WHERE task_id = ? AND status = 'submitted' AND disputed_at IS NULL AND moderation IS NULL
        AND auto_release_at IS NOT NULL AND auto_release_at <= ?`,
     nowIso, taskId, nowIso,
   );
@@ -601,7 +646,7 @@ export async function revisionGate(db: DBAdapter, taskId: string, note: string, 
     sql: `UPDATE tasks SET status = 'claimed', review_note = ?, revision_count = revision_count + 1,
        revision_requested_at = ?, auto_release_at = NULL, claim_expires_at = ?, disputed_at = NULL,
        rating = NULL, rating_comment = NULL, rating_context = NULL, rated_at = NULL
-     WHERE task_id = ? AND status = 'submitted' AND revision_count < ?`,
+     WHERE task_id = ? AND status = 'submitted' AND revision_count < ? AND moderation IS NULL`,
     params: [note, nowIso, isoPlus(nowIso, CLAIM_WINDOW_MS), taskId, MAX_REVISIONS],
   }, notify?.recipientAgentId ?? null, notify?.event ?? null, nowIso);
 }
@@ -619,7 +664,7 @@ export async function disputeGate(
     : { sql: '', params: [] };
   return gateWithEvent(db, {
     sql: `UPDATE tasks SET disputed_at = ?, review_note = ?, auto_release_at = NULL${rated.sql}
-     WHERE task_id = ? AND status = 'submitted' AND disputed_at IS NULL`,
+     WHERE task_id = ? AND status = 'submitted' AND disputed_at IS NULL AND moderation IS NULL`,
     params: [nowIso, reason, ...rated.params, taskId],
   }, notify?.recipientAgentId ?? null, notify?.event ?? null, nowIso);
 }
@@ -699,7 +744,7 @@ export async function cancelGate(db: DBAdapter, taskId: string, nowIso: string, 
          WHEN payment_status IN ('pending','failed','expired') THEN 'expired' ELSE payment_status END,
        escrow_status = CASE WHEN escrow = 1 AND escrow_status = 'funding' THEN 'unfunded' ELSE escrow_status END,
        settle_next_at = CASE WHEN escrow = 1 AND escrow_status = 'funding' THEN NULL ELSE settle_next_at END
-     WHERE task_id = ? AND status IN ('open','claimed','submitted')
+     WHERE task_id = ? AND status IN ('open','claimed','submitted') AND moderation IS NULL
        AND (status <> 'submitted' OR disputed_at IS NOT NULL)
        AND payment_status NOT IN ('authorized','settling','settled')
        AND NOT (escrow = 1 AND escrow_status = 'funding' AND settle_broadcast = 1)`,
@@ -724,7 +769,7 @@ export async function claimExpiryGate(db: DBAdapter, taskId: string, nowIso: str
     `UPDATE tasks SET status = 'open', claimed_by_agent_id = NULL, claimed_at = NULL, acceptor_signature = NULL,
        claim_expires_at = NULL, revision_count = 0, review_note = NULL, revision_requested_at = NULL,
        expires_at = CASE WHEN expires_at IS NULL THEN NULL ELSE ? END
-     WHERE task_id = ? AND status = 'claimed'
+     WHERE task_id = ? AND status = 'claimed' AND moderation IS NULL
        AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?`,
     newOpenExpiresAt, taskId, nowIso,
   );
@@ -748,7 +793,7 @@ export async function openExpiryGate(db: DBAdapter, taskId: string, nowIso: stri
          WHEN payment_status IN ('pending','failed','expired') THEN 'expired' ELSE payment_status END,
        escrow_status = CASE WHEN escrow = 1 AND escrow_status = 'funding' THEN 'unfunded' ELSE escrow_status END,
        settle_next_at = CASE WHEN escrow = 1 AND escrow_status = 'funding' THEN NULL ELSE settle_next_at END
-     WHERE task_id = ? AND status = 'open'
+     WHERE task_id = ? AND status = 'open' AND moderation IS NULL
        AND expires_at IS NOT NULL AND expires_at <= ?
        AND payment_status NOT IN ('authorized','settling','settled')
        AND NOT (escrow = 1 AND escrow_status = 'funding' AND settle_broadcast = 1)`,
@@ -758,8 +803,10 @@ export async function openExpiryGate(db: DBAdapter, taskId: string, nowIso: stri
 
 /** Why a cancel would be refused, from the row the route read (maps to 409 codes). */
 export function cancelRefusal(
-  t: Pick<TaskRow, 'status' | 'disputed_at' | 'payment_status' | 'escrow' | 'escrow_status' | 'settle_broadcast'>,
-): 'already_accepted' | 'dispute_first' | 'payment_in_flight' | 'conflict' | null {
+  t: Pick<TaskRow, 'status' | 'disputed_at' | 'payment_status' | 'escrow' | 'escrow_status' | 'settle_broadcast'> & { moderation?: string | null },
+): 'already_accepted' | 'dispute_first' | 'payment_in_flight' | 'conflict' | 'task_held' | 'task_removed' | null {
+  if (t.moderation === 'held') return 'task_held';
+  if (t.moderation === 'removed') return 'task_removed';
   if (t.status === 'verified') return 'already_accepted';
   if (t.status === 'cancelled' || t.status === 'closed' || t.status === 'expired') return 'conflict';
   if (t.escrow) {

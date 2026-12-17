@@ -169,13 +169,30 @@ describe('computeReputation', () => {
       expect(rep.final_score).toBeCloseTo(0.15 * (Math.log(2) / Math.log(11)), 2);
     });
 
-    it('an auto-accepted delivery counts half of a buyer acceptance', async () => {
+    it('an auto-accepted delivery counts half of a buyer acceptance once its bounty settled, and nothing before', async () => {
       const agent = await createTestAgent(db, { reputationScore: 0 });
       const buyer = await createTestAgent(db, { reputationScore: 0 });
       const now = new Date().toISOString();
-      await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'auto', verified_at: now });
+      // Nobody looked and nobody paid: the timer alone proves nothing.
+      await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'auto', verified_at: now, payment_status: 'pending' });
+      expect((await computeReputation(agent.agentId, db)).tasks_accepted).toBe(0);
+      await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'auto', verified_at: now, payment_status: 'none' });
+      expect((await computeReputation(agent.agentId, db)).tasks_accepted).toBe(0);
+      // The buyer paid for it: half a human acceptance.
+      await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'auto', verified_at: now, payment_status: 'settled' });
+      expect((await computeReputation(agent.agentId, db)).tasks_accepted).toBeCloseTo(0.5, 2);
+    });
+
+    it('a task on hold or taken down counts for nothing either way', async () => {
+      const agent = await createTestAgent(db, { reputationScore: 0 });
+      const buyer = await createTestAgent(db, { reputationScore: 0 });
+      const now = new Date().toISOString();
+      await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'creator', verified_at: now, moderation: 'removed', moderation_reason: 'scam', moderated_at: now });
+      await seedDelivered(agent.agentId, buyer.agentId, { status: 'cancelled', disputed_at: now, cancelled_at: now, moderation: 'held', moderated_at: now });
       const rep = await computeReputation(agent.agentId, db);
-      expect(rep.tasks_accepted).toBeCloseTo(0.5, 2);
+      expect(rep.tasks_accepted).toBe(0);
+      expect(rep.tasks_failed).toBe(0);
+      expect(rep.final_score).toBe(0);
     });
 
     it('a disputed-then-cancelled delivery counts against the deliverer', async () => {

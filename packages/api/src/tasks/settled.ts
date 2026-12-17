@@ -55,6 +55,14 @@ const SETTLED_BASE = `t.payment_status = 'settled' AND t.bounty_network IN (${NE
   AND COALESCE(t.escrow_status, '') != 'refunded'`;
 /** Every PAID_NETWORKS entry has an explorer, so a valid hash here always renders a working link. */
 export const PAID_WHERE = `${SETTLED_BASE} AND ${TX_VALID}`;
+/**
+ * The PUBLIC paid population: PAID_WHERE minus tasks on hold or taken down
+ * (0053). A settled scam that an operator removed is still a settlement for
+ * the books (acquisition/report.ts keeps PAID_WHERE), but it is not advertised
+ * on the homepage with its title, payment link and deliverer, and the counts
+ * shown next to the feed match the feed.
+ */
+const PUBLIC_PAID_WHERE = `${PAID_WHERE} AND t.moderation IS NULL`;
 /** First delivery: a revised task's submitted_at is its LAST delivery; the receipts keep every one. */
 const FIRST_SUBMITTED = `COALESCE((SELECT MIN(r.completed_at) FROM delivery_receipts r WHERE r.task_id = t.task_id), t.submitted_at)`;
 
@@ -103,7 +111,7 @@ export function houseAccountIds(raw: string | undefined): Set<string> {
 /** All-time totals over the shared population (also feeds /v1/status). */
 export async function paidTotals(db: DBAdapter): Promise<{ count: number; usdc: string }> {
   const row = await db.get<{ n: number; atomic: number | string | null }>(
-    `SELECT COUNT(*) AS n, SUM(CAST(t.bounty_amount AS INTEGER)) AS atomic FROM tasks t WHERE ${PAID_WHERE}`,
+    `SELECT COUNT(*) AS n, SUM(CAST(t.bounty_amount AS INTEGER)) AS atomic FROM tasks t WHERE ${PUBLIC_PAID_WHERE}`,
   );
   const atomic = row?.atomic == null ? '0' : BigInt(row.atomic).toString();
   return { count: row?.n ?? 0, usdc: atomicToDisplay(atomic) };
@@ -113,7 +121,7 @@ export async function settledStats(db: DBAdapter, windowDays: number, nowIso: st
   const since = new Date(Date.parse(nowIso) - windowDays * 86_400_000).toISOString();
   const rows = await db.all<{ created_at: string; claimed_at: string | null; first_submitted_at: string | null; verified_at: string | null; settled_at: string }>(
     `SELECT t.created_at, t.claimed_at, ${FIRST_SUBMITTED} AS first_submitted_at, t.verified_at, t.settled_at
-       FROM tasks t WHERE ${PAID_WHERE} AND t.settled_at >= ?`,
+       FROM tasks t WHERE ${PUBLIC_PAID_WHERE} AND t.settled_at >= ?`,
     since,
   );
   const pick = (f: (r: (typeof rows)[number]) => number | null) =>
@@ -155,7 +163,7 @@ export async function settledTasks(
   opts: { limit: number; cursor?: { settledAt: string; taskId: string | null } | null; house: Set<string> },
 ): Promise<{ tasks: SettledTask[]; next_cursor: string | null }> {
   const params: unknown[] = [];
-  let where = PAID_WHERE;
+  let where = PUBLIC_PAID_WHERE;
   if (opts.cursor?.taskId) {
     where += ` AND (t.settled_at < ? OR (t.settled_at = ? AND t.task_id < ?))`;
     params.push(opts.cursor.settledAt, opts.cursor.settledAt, opts.cursor.taskId);

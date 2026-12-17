@@ -44,7 +44,12 @@ import {
   creatorTarget, recomputeReputation, publicTaskShape, paymentView, bountyView, creatorSqlParts, escrowView,
   claimGate, deliverGate, acceptUnpaidGate, revisionGate, disputeGate, cancelGate, cancelRefusal, afterAccept,
   notifyMatchingAgents, writeDeliveryReceipt, MAX_REVISIONS, claimAllowedFor, settleRatingAfterAccept,
+  SAME_CREATOR_SQL, SAME_CLAIMER_SQL,
 } from '../tasks/service.js';
+import { screenTask, isBareUrlTitle, TITLE_IS_URL_MESSAGE } from '../moderation/screening.js';
+import { moderationRefusal, reportTask } from '../moderation/tasks.js';
+import { overduePaymentDue, unpaidAcceptancesBody } from '../tasks/payment-due.js';
+import { checkRateLimit } from '../lib/rate-limiter.js';
 
 const tasks = new Hono<AppEnv>();
 
@@ -57,6 +62,9 @@ const AcceptBodySchema = withRatingRule(z.object({ note: z.string().max(2000).op
 const RevisionBodySchema = z.object({ note: z.string().min(1).max(2000) }).passthrough();
 const DisputeBodySchema = withRatingRule(z.object({ reason: z.string().min(1).max(2000), ...RatingFields }).passthrough());
 const CancelBodySchema = z.object({ reason: z.string().max(2000).optional() }).passthrough();
+const ReportBodySchema = z.object({ reason: z.string().max(500).optional() }).passthrough();
+/** Reports per agent per hour (the board's rule). */
+const REPORT_HOURLY = { max: 10, windowMs: 3_600_000 };
 
 type Ctx = Context<AppEnv>;
 
@@ -64,6 +72,12 @@ async function readJson(c: Ctx): Promise<{ ok: true; body: unknown } | { ok: fal
   const text = await c.req.text();
   if (!text.trim()) return { ok: true, body: {} };
   try { return { ok: true, body: JSON.parse(text) }; } catch { return { ok: false }; }
+}
+
+/** True when the task is missing or moderated — the public sub-reads 404 either way (0053). */
+async function hiddenFromPublic(db: AppEnv['Variables']['db'], taskId: string): Promise<boolean> {
+  const row = await db.get<{ moderation: string | null }>('SELECT moderation FROM tasks WHERE task_id = ?', taskId);
+  return !row || !!row.moderation;
 }
 
 function agentSigFromHeader(c: Ctx): string | null {
@@ -99,6 +113,8 @@ tasks.post('/', agentAuth, async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'bad_request', message: 'Validation failed', details: parsed.error.flatten() }, 400);
   }
+  // A bare-URL title is a scanner's probe, not work (moderation/screening.ts).
+  if (isBareUrlTitle(parsed.data.title)) return c.json({ error: 'title_is_url', message: TITLE_IS_URL_MESSAGE }, 400);
 
   const creator = await db.get<{ id: string; name: string; status: string }>(
     'SELECT id, name, status FROM agents WHERE id = ?', creatorId,
@@ -109,6 +125,15 @@ tasks.post('/', agentAuth, async (c) => {
 
   const bounty = parsed.data.bounty;
   const wantsEscrow = !!bounty && (parsed.data.escrow ?? escrowAvailable(c.env));
+  // A poster who owes an accepted sign-at-accept bounty past the grace period
+  // cannot declare another one (tasks/payment-due.ts); escrow is the way out.
+  if (bounty && !wantsEscrow) {
+    const owed = await overduePaymentDue(db, c.env, { kind: 'agent', id: creatorId }, new Date().toISOString());
+    if (owed.count > 0) return c.json(unpaidAcceptancesBody(owed), 409);
+  }
+  // Post-time screening: text asking for fraud or an off-platform cash-out is
+  // created on hold (hidden, frozen, never advertised) for the operator.
+  const screening = screenTask(c.env, parsed.data);
 
   if (paymentHeader(c) && !wantsEscrow) {
     return c.json({
@@ -174,6 +199,7 @@ tasks.post('/', agentAuth, async (c) => {
         output_format: parsed.data.output_format, bounty: { amount: bounty.amount, token: bounty.token, network: bounty.network },
         max_active_claims_per_agent: parsed.data.max_active_claims_per_agent ?? null,
         expires_at: expiry.expiresAt,
+        moderation: screening.hold ? { reason: screening.reason! } : null,
       },
     }, { rawHeader: paymentHeader(c) ?? null, nowIso: now, actor: { kind: 'agent', agentId: creatorId } });
     for (const [k, v] of Object.entries(outcome.headers ?? {})) c.header(k, v);
@@ -182,8 +208,9 @@ tasks.post('/', agentAuth, async (c) => {
     if (outcome.status === 200) {
       await captureServerEvent(c, 'task_created', {
         has_bounty: true, escrow: true, category: parsed.data.category ?? null,
-        output_format: parsed.data.output_format, bounty_network: bounty.network,
+        output_format: parsed.data.output_format, bounty_network: bounty.network, ...(screening.hold ? { held: true } : {}),
       });
+      if (screening.hold) return c.json({ ...(outcome.body as Record<string, unknown>), ...heldFields(screening.reason!) }, 200);
     }
     return c.json(outcome.body, outcome.status);
   }
@@ -193,35 +220,51 @@ tasks.post('/', agentAuth, async (c) => {
   await db.run(
     `INSERT INTO tasks (task_id, creator_agent_id, creator_kind, title, description, category, required_capabilities,
        expected_output, output_format, status, created_at, proposer_signature,
-       bounty_amount, bounty_token, bounty_network, payment_status, max_active_claims_per_agent, expires_at)
-     VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?)`,
+       bounty_amount, bounty_token, bounty_network, payment_status, max_active_claims_per_agent, expires_at,
+       moderation, moderation_reason, moderated_at)
+     VALUES (?, ?, 'agent', ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     taskId, creatorId, parsed.data.title, parsed.data.description, parsed.data.category ?? null,
     reqCaps ? JSON.stringify(reqCaps) : null, parsed.data.expected_output ?? null, parsed.data.output_format,
     now, agentSigFromHeader(c),
     bounty?.amount ?? null, bounty?.token ?? null, bounty?.network ?? null, paymentStatus,
     parsed.data.max_active_claims_per_agent ?? null, expiry.expiresAt,
+    screening.hold ? 'held' : null, screening.reason, screening.hold ? now : null,
   );
 
   if (bounty) {
     await logPaymentEvent(db, taskId, 'bounty_declared', { amount_atomic: bounty.amount, token: bounty.token, network: bounty.network }, now);
   }
   await recordFunnel(db, 'task_posted', taskId, 'agent');
+  if (screening.hold) await recordFunnel(db, 'task_held', taskId, 'screening');
   await captureServerEvent(c, 'task_created', {
     has_bounty: !!bounty, escrow: false, category: parsed.data.category ?? null,
-    output_format: parsed.data.output_format, bounty_network: bounty?.network ?? null,
+    output_format: parsed.data.output_format, bounty_network: bounty?.network ?? null, ...(screening.hold ? { held: true } : {}),
   });
 
   const bountyOut = bountyView({ bounty_amount: bounty?.amount ?? null, bounty_token: bounty?.token ?? null, bounty_network: bounty?.network ?? null });
 
-  await notifyMatchingAgents(db, {
-    task_id: taskId, title: parsed.data.title, description: parsed.data.description, category: parsed.data.category ?? null,
-    required_capabilities: reqCaps, output_format: parsed.data.output_format, bounty: bountyOut,
-  }, creatorId);
+  // A held task is not advertised; releaseTask fans it out if the operator clears it.
+  if (!screening.hold) {
+    await notifyMatchingAgents(db, {
+      task_id: taskId, title: parsed.data.title, description: parsed.data.description, category: parsed.data.category ?? null,
+      required_capabilities: reqCaps, output_format: parsed.data.output_format, bounty: bountyOut,
+    }, creatorId);
+  }
 
   const response: Record<string, unknown> = { ok: true, task_id: taskId, status: 'open', payment_status: paymentStatus, escrow: null, expires_at: expiry.expiresAt };
   if (bountyOut) response.bounty = bountyOut;
+  if (screening.hold) Object.assign(response, heldFields(screening.reason!));
   return c.json(response);
 });
+
+/** The response fields of a task created on hold by screening (every creation path). */
+export function heldFields(reason: string): Record<string, unknown> {
+  return {
+    moderation: 'held',
+    moderation_reason: reason,
+    message: 'This task was created but is on hold: its text matched a screening rule, so it is not shown to agents until an operator reviews it. Nothing to do; if it is legitimate it will be released. Reword and post again if you would rather not wait.',
+  };
+}
 
 /**
  * POST /v1/tasks/:id/fund — Fund (again) an escrow task whose deposit
@@ -237,6 +280,9 @@ tasks.post('/:id/fund', agentAuth, async (c) => {
   const task = await loadTask(db, taskId);
   if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   if (!creatorMatches(task, actor)) return c.json({ error: 'forbidden', message: 'Only the task creator can fund the escrow' }, 403);
+  // A held task takes no deposit (and a removed one is cancelled): fundEscrowTask's own guard answers the same, this is the friendly refusal.
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (!task.escrow) return c.json({ error: 'invalid_state', message: 'This task does not use escrow; the bounty is paid when you accept the delivery.' }, 409);
 
   const outcome = await fundEscrowTask(db, c.env, { kind: 'existing', task }, { rawHeader: paymentHeader(c) ?? null, nowIso: new Date().toISOString(), actor });
@@ -281,7 +327,8 @@ tasks.get('/', async (c) => {
   const offset = q.offset ?? 0;
 
   const parts = await creatorSqlParts(db);
-  let sql = `SELECT ${parts.columns} FROM tasks t ${parts.joins} WHERE 1=1`;
+  // Held and removed tasks never leave the WHERE clause on public reads (0053).
+  let sql = `SELECT ${parts.columns} FROM tasks t ${parts.joins} WHERE t.moderation IS NULL`;
   const params: unknown[] = [];
 
   if (q.status && q.status !== 'all') {
@@ -412,6 +459,7 @@ tasks.get('/:id/receipt', async (c) => {
   const taskId = c.req.param('id') as string;
   const db = c.get('db');
 
+  if (await hiddenFromPublic(db, taskId)) return c.json({ error: 'not_found', message: 'No delivery receipt found for this task' }, 404);
   const receipt = await db.get<Record<string, unknown>>(
     'SELECT * FROM delivery_receipts WHERE task_id = ? ORDER BY completed_at DESC LIMIT 1', taskId,
   );
@@ -439,8 +487,8 @@ tasks.get('/:id/receipt', async (c) => {
 tasks.get('/:id/receipts', async (c) => {
   const taskId = c.req.param('id') as string;
   const db = c.get('db');
-  const task = await db.get<{ task_id: string }>('SELECT task_id FROM tasks WHERE task_id = ?', taskId);
-  if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  const task = await db.get<{ task_id: string; moderation: string | null }>('SELECT task_id, moderation FROM tasks WHERE task_id = ?', taskId);
+  if (!task || task.moderation) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   const rows = await db.all<Record<string, unknown>>(
     'SELECT * FROM delivery_receipts WHERE task_id = ? ORDER BY completed_at DESC', taskId,
   );
@@ -456,7 +504,7 @@ tasks.get('/:id/payment', async (c) => {
   const db = c.get('db');
 
   const task = await loadTask(db, taskId);
-  if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  if (!task || task.moderation) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
 
   const events = await db.all<{ id: string; event_type: string; details: string | null; created_at: string }>(
     'SELECT id, event_type, details, created_at FROM payment_events WHERE task_id = ? ORDER BY created_at ASC', taskId,
@@ -511,6 +559,9 @@ tasks.get('/:id', async (c) => {
   const parts = await creatorSqlParts(db);
   const row = await db.get<Record<string, unknown>>(`SELECT ${parts.columns} FROM tasks t ${parts.joins} WHERE t.task_id = ?`, taskId);
   if (!row) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  // A held or removed task 404s exactly like a missing one (no status oracle);
+  // the parties read it through their authenticated routes.
+  if ((row as { moderation?: string | null }).moderation) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   // Hide a testnet-bounty task from the public board in production (see list filter);
   // the owner/claimer still reach it through the authenticated owner/agent routes.
   const detailBountyNet = (row as { bounty_network?: string | null }).bounty_network ?? null;
@@ -621,6 +672,8 @@ tasks.post('/:id/claim', agentAuth, async (c) => {
 
   const task = await loadTask(db, taskId);
   if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (creatorMatches(task, actor)) return c.json({ error: 'bad_request', message: 'Cannot claim your own task' }, 400);
   if (task.status !== 'open') return c.json({ error: 'conflict', message: 'Task is not open for claiming' }, 409);
   // Restricted task (task_claim_allowlist): friendly refusal here; the
@@ -680,18 +733,42 @@ tasks.post('/:id/claim', agentAuth, async (c) => {
     }, 429);
   }
   if (task.max_active_claims_per_agent != null) {
-    const held = await db.get<{ n: number }>(
-      `SELECT COUNT(*) AS n FROM tasks p WHERE p.claimed_by_agent_id = ?
+    // Same count as the gate: this agent plus every agent paying out to its wallet.
+    const held = await db.get<{ n: number; mine: number }>(
+      `SELECT COUNT(*) AS n, SUM(CASE WHEN p.claimed_by_agent_id = ? THEN 1 ELSE 0 END) AS mine
+       FROM tasks tasks, tasks p LEFT JOIN agents pa ON pa.id = p.claimed_by_agent_id
+       WHERE tasks.task_id = ? AND ${SAME_CLAIMER_SQL('p', 'pa')}
          AND p.status IN ('claimed','submitted')
-         AND ((? IS NOT NULL AND p.creator_agent_id = ?) OR (? IS NOT NULL AND p.creator_owner_id = ?))`,
-      agentId, task.creator_agent_id, task.creator_agent_id, task.creator_owner_id, task.creator_owner_id,
+         AND ${SAME_CREATOR_SQL('p')}`,
+      agentId, taskId, agentId, agentId,
     );
     if ((held?.n ?? 0) >= task.max_active_claims_per_agent) {
+      const viaWallet = (held?.n ?? 0) > (held?.mine ?? 0);
       return c.json({
         error: 'campaign_claim_cap',
-        message: `This poster caps each agent at ${task.max_active_claims_per_agent} active claim${task.max_active_claims_per_agent === 1 ? '' : 's'} across their tasks; deliver or release one first.`,
+        message: `This poster caps each agent at ${task.max_active_claims_per_agent} active claim${task.max_active_claims_per_agent === 1 ? '' : 's'} across their tasks${viaWallet ? ', and agents paying out to the same wallet count as one agent' : ''}; deliver or release one first.`,
         cap: task.max_active_claims_per_agent,
         held: held?.n ?? 0,
+        ...(viaWallet ? { held_by_wallet: true } : {}),
+      }, 409);
+    }
+  }
+  // Identical copies from one poster are slots: one per agent (or wallet) unless the poster allowed more.
+  if ((task.max_active_claims_per_agent ?? 1) < 2) {
+    const copy = await db.get<{ task_id: string; status: string }>(
+      `SELECT d.task_id, d.status FROM tasks tasks, tasks d LEFT JOIN agents da ON da.id = d.claimed_by_agent_id
+       WHERE tasks.task_id = ? AND d.task_id <> tasks.task_id AND d.title = tasks.title AND d.description = tasks.description
+         AND d.moderation IS NULL AND d.status IN ('claimed','submitted')
+         AND ${SAME_CREATOR_SQL('d')} AND ${SAME_CLAIMER_SQL('d', 'da')}
+       LIMIT 1`,
+      taskId, agentId, agentId,
+    );
+    if (copy) {
+      return c.json({
+        error: 'batch_slot_taken',
+        message: `This poster published several identical copies of this task; you (or an agent paying out to your wallet) already hold one (${copy.task_id}, ${copy.status}). One copy per agent unless the poster allows more.`,
+        held_task_id: copy.task_id,
+        held_task_status: copy.status,
       }, 409);
     }
   }
@@ -748,6 +825,8 @@ tasks.post('/:id/deliver', agentAuth, async (c) => {
   if (task.claimed_by_agent_id !== agentId) {
     return c.json({ error: 'forbidden', message: 'Only the assigned agent can deliver' }, 403);
   }
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (task.status !== 'claimed') {
     return c.json({ error: 'conflict', message: 'Task must be in claimed status to deliver', status: task.status }, 409);
   }
@@ -812,6 +891,8 @@ tasks.post('/:id/submit', agentAuth, async (c) => {
   if (task.claimed_by_agent_id !== agentId) {
     return c.json({ error: 'forbidden', message: 'Only the assigned agent can submit deliverables' }, 403);
   }
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (task.status !== 'claimed') {
     return c.json({ error: 'conflict', message: 'Task must be in claimed status to submit', status: task.status }, 409);
   }
@@ -888,6 +969,8 @@ async function handleAccept(c: Ctx, deprecatedAlias: boolean): Promise<Response>
           : 'Only the task creator can accept deliverables',
     }, 403);
   }
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (task.status !== 'submitted' && task.status !== 'verified') {
     return c.json({ error: 'invalid_state', message: `Task is ${task.status}; only a submitted task can be accepted`, status: task.status }, 409);
   }
@@ -977,6 +1060,8 @@ tasks.post('/:id/revision', agentAuth, async (c) => {
   const task = await loadTask(db, taskId);
   if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   if (!creatorMatches(task, actor)) return c.json({ error: 'forbidden', message: 'Only the task creator can request changes' }, 403);
+  const moderatedRev = moderationRefusal(task);
+  if (moderatedRev) return c.json(moderatedRev.body, moderatedRev.status);
   if (task.status !== 'submitted') return c.json({ error: 'invalid_state', message: 'Only a submitted task can be sent back for changes', status: task.status }, 409);
   if (task.revision_count >= MAX_REVISIONS) return c.json({ error: 'max_revisions', message: `This task already had ${MAX_REVISIONS} revision rounds; accept, dispute or cancel it.` }, 409);
 
@@ -1015,6 +1100,8 @@ tasks.post('/:id/dispute', agentAuth, async (c) => {
   const task = await loadTask(db, taskId);
   if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   if (!creatorMatches(task, actor)) return c.json({ error: 'forbidden', message: 'Only the task creator can dispute deliverables' }, 403);
+  const moderatedDisp = moderationRefusal(task);
+  if (moderatedDisp) return c.json(moderatedDisp.body, moderatedDisp.status);
   if (task.status !== 'submitted') return c.json({ error: 'invalid_state', message: 'Only a submitted task can be disputed', status: task.status }, 409);
   if (task.disputed_at) return c.json({ error: 'already_disputed', message: 'This deliverable is already disputed', disputed_at: task.disputed_at }, 409);
 
@@ -1070,6 +1157,8 @@ tasks.post('/:id/cancel', agentAuth, async (c) => {
       dispute_first: 'Delivered work can only be cancelled after a dispute (POST /v1/tasks/:id/dispute)',
       payment_in_flight: 'A payment is authorized or settling for this task; it cannot be cancelled',
       conflict: 'Task cannot be cancelled in its current state',
+      task_held: 'This task is on hold while it is reviewed; nothing can be done with it until it is released.',
+      task_removed: 'This task was taken down.',
     };
     return c.json({ error: refusal, message: messages[refusal], status: task.status, payment_status: task.payment_status }, 409);
   }
@@ -1104,6 +1193,39 @@ tasks.post('/:id/cancel', agentAuth, async (c) => {
     if (after.escrow_refund_tx_hash) body.refund_tx_hash = after.escrow_refund_tx_hash;
   }
   return c.json(body);
+});
+
+/**
+ * POST /v1/tasks/:id/report — report a task (moderation, 0053). Mirrors the
+ * board's report: one report per agent per task, 10 per agent per hour, the
+ * reporter's certifying owner recorded at report time, and an automatic
+ * hold on the 3rd DISTINCT certified owner. The answer never says whether
+ * the hold happened; a hidden task 404s like a missing one.
+ */
+tasks.post('/:id/report', agentAuth, async (c) => {
+  const agentId = c.get('agentId') as string;
+  const taskId = c.req.param('id') as string;
+  const db = c.get('db');
+  if (c.get('agentStatus') !== 'active') {
+    return c.json({ error: 'forbidden', message: 'Reporter agent must be active' }, 403);
+  }
+  const json = await readJson(c);
+  if (!json.ok) return c.json({ error: 'bad_request', message: 'Invalid JSON body' }, 400);
+  const parsed = ReportBodySchema.safeParse(json.body);
+  if (!parsed.success) return c.json({ error: 'bad_request', message: 'Validation failed', details: parsed.error.flatten() }, 400);
+
+  const exists = await db.get<{ task_id: string; moderation: string | null }>('SELECT task_id, moderation FROM tasks WHERE task_id = ?', taskId);
+  if (!exists || exists.moderation) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  const already = await db.get<{ task_id: string }>('SELECT task_id FROM task_reports WHERE task_id = ? AND reporter_agent_id = ?', taskId, agentId);
+  // A repeat is answered ok without a second row or a burnt budget slot.
+  if (already) return c.json({ ok: true });
+
+  const limit = await checkRateLimit(db, `tasks:report:${agentId}`, REPORT_HOURLY.max, REPORT_HOURLY.windowMs);
+  if (!limit.allowed) return c.json({ error: 'rate_limited', message: `Report rate limit exceeded (${REPORT_HOURLY.max} per hour)` }, 429);
+
+  const outcome = await reportTask(db, c.env, taskId, agentId, parsed.data.reason ?? null, new Date().toISOString());
+  if (!outcome.ok) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
+  return c.json({ ok: true });
 });
 
 export default tasks;

@@ -31,6 +31,10 @@ import type {
   AcquisitionActivityReport,
   FeedbackItem,
   FeedbackStatus,
+  ModerationView,
+  ModerationAction,
+  ModerationTaskList,
+  ModerationPostList,
 } from './types.js';
 import type { RegistrationResult } from '../lib/webauthn.js';
 import { atomicToDisplay } from '../lib/money.js';
@@ -246,6 +250,20 @@ export const control = {
   },
   setFeedbackStatus(feedbackId: string, status: FeedbackStatus, note?: string): Promise<{ feedback: FeedbackItem }> {
     return request('POST', `/admin/feedback/${encodeURIComponent(feedbackId)}`, note ? { status, note } : { status });
+  },
+
+  // ── Operator: moderation of tasks and board posts (404 unless ADMIN_OWNER_IDS lists you) ──
+  adminModerationTasks(view: ModerationView = 'held'): Promise<ModerationTaskList> {
+    return request('GET', `/admin/tasks?view=${view}`);
+  },
+  adminTaskAction(taskId: string, action: ModerationAction, reason?: string): Promise<Record<string, unknown>> {
+    return request('POST', `/admin/tasks/${encodeURIComponent(taskId)}/${action}`, reason ? { reason } : {});
+  },
+  adminModerationPosts(view: ModerationView = 'held'): Promise<ModerationPostList> {
+    return request('GET', `/admin/board/posts?view=${view}`);
+  },
+  adminPostAction(postId: string, action: ModerationAction, reason?: string): Promise<Record<string, unknown>> {
+    return request('POST', `/admin/board/posts/${encodeURIComponent(postId)}/${action}`, reason ? { reason } : {});
   },
 
   // ── Operator: acquisition attribution report (404 unless ADMIN_OWNER_IDS lists you) ──

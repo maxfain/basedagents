@@ -13,10 +13,17 @@
  *
  * Task completion (Tasks P0, D6 — ADDITIVE, never renormalises the weights above):
  *   task_completion (0.15) — accepted deliveries vs disputed-then-cancelled ones,
- *   time-decayed; an acceptance by the 7-day timer counts half of a buyer's
- *   acceptance; its own confidence min(1, ln(1+n_t)/ln 11) (full at 10 tasks).
+ *   time-decayed; its own confidence min(1, ln(1+n_t)/ln 11) (full at 10 tasks).
+ *   A buyer's acceptance counts 1. An acceptance by the 7-day timer counts 0.5
+ *   ONLY when the bounty was actually paid (`payment_status = settled`: the
+ *   buyer let the money go, which is a judgment); a timer acceptance nobody
+ *   paid for — a free task, or a declared bounty the buyer never signed — counts
+ *   0: silence on free work is not a review, and 200 of the 293 deliveries on
+ *   the production board were "delivered" under ten minutes after the claim and
+ *   accepted by nobody. Tasks the operator held or removed (0053) count nothing.
  *   Exactly zero for an agent that never delivered a task, so no existing score
- *   moves. Settlement never affects the deliverer (it is the buyer's money).
+ *   moves. A buyer's own settlement failure never hurts the deliverer: a
+ *   buyer-accepted task counts 1 paid or not.
  *
  * Confidence:
  *   min(1, log(1+n) / log(21)) — full weight at 20 received verifications
@@ -46,6 +53,16 @@ interface TaskOutcomeRow {
   verified_at: string | null;
   cancelled_at: string | null;
   disputed_at: string | null;
+  payment_status: string | null;
+}
+
+/**
+ * How much one accepted delivery counts before time decay: a buyer's acceptance
+ * 1, a timer acceptance 0.5 when the bounty settled, else 0.
+ */
+export function acceptanceWeight(r: Pick<TaskOutcomeRow, 'accepted_by' | 'payment_status'>): number {
+  if (r.accepted_by !== 'auto') return 1;
+  return r.payment_status === 'settled' ? 0.5 : 0;
 }
 
 interface StructuredReport {
@@ -88,7 +105,7 @@ export interface ReputationBreakdown {
   verifications_received: number;
   verifications_given: number;
   safety_flags: number;
-  /** Time-decayed acceptance weight (an auto-acceptance counts 0.5), rounded. */
+  /** Time-decayed acceptance weight (a timer acceptance counts 0.5 when paid, else 0), rounded. */
   tasks_accepted: number;
   /** Time-decayed count of deliveries the buyer disputed and then cancelled, rounded. */
   tasks_failed: number;
@@ -107,8 +124,8 @@ async function taskCompletion(agentId: string, db: DBAdapter): Promise<{ compone
   let rows: TaskOutcomeRow[] = [];
   try {
     rows = await db.all<TaskOutcomeRow>(
-      `SELECT status, accepted_by, verified_at, cancelled_at, disputed_at FROM tasks
-       WHERE claimed_by_agent_id = ?
+      `SELECT status, accepted_by, verified_at, cancelled_at, disputed_at, payment_status FROM tasks
+       WHERE claimed_by_agent_id = ? AND moderation IS NULL
          AND (status = 'verified' OR (status = 'cancelled' AND disputed_at IS NOT NULL))`,
       agentId,
     );
@@ -119,7 +136,7 @@ async function taskCompletion(agentId: string, db: DBAdapter): Promise<{ compone
   let failed = 0;
   for (const r of rows) {
     if (r.status === 'verified') {
-      accepted += decayWeight(r.verified_at ?? new Date().toISOString()) * (r.accepted_by === 'auto' ? 0.5 : 1);
+      accepted += decayWeight(r.verified_at ?? new Date().toISOString()) * acceptanceWeight(r);
     } else {
       failed += decayWeight(r.cancelled_at ?? r.disputed_at ?? new Date().toISOString());
     }

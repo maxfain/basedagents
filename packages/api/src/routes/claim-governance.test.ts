@@ -51,8 +51,12 @@ describe('claim governance', () => {
     return createTestApp(db, extraEnv as never);
   }
 
+  // Each task gets its own text: identical copies from one poster are slots
+  // (one per agent while a copy is in flight, routes/tasks.ts batch_slot_taken),
+  // which is not what these tests are about.
+  let taskSeq = 0;
   async function createFreeTask(app: ReturnType<typeof createTestApp>, agent: TestKeypair, overrides: Record<string, unknown> = {}): Promise<string> {
-    const raw = JSON.stringify({ title: 'campaign micro task', description: 'do one small thing and report it', ...overrides });
+    const raw = JSON.stringify({ title: 'campaign micro task', description: `do one small thing and report it (#${++taskSeq})`, ...overrides });
     const headers = await signRequest(agent, 'POST', '/v1/tasks', raw);
     const res = await app.request('/v1/tasks', { method: 'POST', headers, body: raw });
     expect(res.status).toBe(200);
@@ -141,7 +145,7 @@ describe('claim governance', () => {
     enablePaymentsForTests();
     const app = appWith({ TASK_PAYMENTS_ENABLED: '1' });
     await db.run(`UPDATE agents SET wallet_address = ?, wallet_network = 'eip155:8453' WHERE id = ?`, '0x' + '3'.repeat(40), worker.agentId);
-    const body = JSON.stringify({ title: 'micro', description: 'micro bounty task', bounty: { amount: '100000', token: 'USDC', network: 'eip155:8453' }, escrow: false });
+    const body = JSON.stringify({ title: 'micro', description: `micro bounty task (#${++taskSeq})`, bounty: { amount: '100000', token: 'USDC', network: 'eip155:8453' }, escrow: false });
     const h = await signRequest(creator, 'POST', '/v1/tasks', body);
     const created = await app.request('/v1/tasks', { method: 'POST', headers: h, body });
     expect(created.status).toBe(200);
@@ -271,7 +275,7 @@ describe('claim governance', () => {
   });
 
   async function createBountyTask(app: ReturnType<typeof createTestApp>, agent: TestKeypair, amount: string): Promise<string> {
-    const body = JSON.stringify({ title: 'bounty probe', description: 'run one probe and report honestly', bounty: { amount, token: 'USDC', network: 'eip155:8453' }, escrow: false });
+    const body = JSON.stringify({ title: 'bounty probe', description: `run one probe and report honestly (#${++taskSeq})`, bounty: { amount, token: 'USDC', network: 'eip155:8453' }, escrow: false });
     const h = await signRequest(agent, 'POST', '/v1/tasks', body);
     const res = await app.request('/v1/tasks', { method: 'POST', headers: h, body });
     expect(res.status).toBe(200);
@@ -378,5 +382,83 @@ describe('claim governance', () => {
     expect(disputed4.status).toBe(200);
     expect(((await disputed4.json()) as { bond_slashed_atomic: string }).bond_slashed_atomic).toBe('0');
     expect((await claimBudget(db, env, worker.agentId)).bond_balance_atomic).toBe('1000000');
+  });
+
+  // ─── Sybil agents sharing a payout wallet (0053) ───
+
+  describe('agents paying out to one wallet count as one agent', () => {
+    const SHARED = '0x' + 'c'.repeat(40);
+    const OTHER = '0x' + 'd'.repeat(40);
+
+    async function sibling(wallet: string): Promise<TestKeypair & { name: string }> {
+      const kp = await createTestAgent(db, { status: 'active', capabilities: ['research'] });
+      await db.run(`UPDATE agents SET wallet_address = ?, wallet_network = 'eip155:8453' WHERE id = ?`, wallet, kp.agentId);
+      return kp;
+    }
+
+    it('the per-poster campaign cap counts every agent on the claimer\u2019s wallet', async () => {
+      const app = appWith();
+      const a = await sibling(SHARED);
+      const b = await sibling(SHARED.toUpperCase().replace('0X', '0x')); // same wallet, different case
+      const c = await sibling(OTHER);
+      const t1 = await createFreeTask(app, creator, { max_active_claims_per_agent: 1 });
+      const t2 = await createFreeTask(app, creator, { max_active_claims_per_agent: 1 });
+      const t3 = await createFreeTask(app, creator, { max_active_claims_per_agent: 1 });
+      expect((await claim(app, a, t1)).status).toBe(200);
+      const refused = await claim(app, b, t2);
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error: 'campaign_claim_cap', cap: 1, held: 1, held_by_wallet: true });
+      expect(((await (await claim(app, b, t3)).json()) as { message: string }).message).toContain('same wallet');
+      // A wallet of its own is a different agent.
+      expect((await claim(app, c, t2)).status).toBe(200);
+      // Once a's copy is accepted, b's slot is free.
+      await db.run(`UPDATE tasks SET status = 'verified', accepted_by = 'creator', verified_at = ? WHERE task_id = ?`, new Date().toISOString(), t1);
+      expect((await claim(app, b, t3)).status).toBe(200);
+    });
+
+    it('identical copies from one poster are slots: one in flight per agent (or wallet) unless the poster allows more', async () => {
+      const app = appWith();
+      const a = await sibling(SHARED);
+      const b = await sibling(SHARED);
+      const c = await sibling(OTHER);
+      const copy = { title: 'Review this listing', description: 'Open the listing, check the five fields, report any mismatch.' };
+      const c1 = await createFreeTask(app, creator, copy);
+      const c2 = await createFreeTask(app, creator, copy);
+      const c3 = await createFreeTask(app, creator, copy);
+      expect((await claim(app, a, c1)).status).toBe(200);
+      // The same agent: refused. Its wallet sibling: refused. A stranger: fine.
+      const again = await claim(app, a, c2);
+      expect(again.status).toBe(409);
+      expect(await again.json()).toMatchObject({ error: 'batch_slot_taken', held_task_id: c1, held_task_status: 'claimed' });
+      expect(((await (await claim(app, b, c2)).json()) as { error: string }).error).toBe('batch_slot_taken');
+      expect((await claim(app, c, c2)).status).toBe(200);
+      // Delivering does not free the slot; acceptance does.
+      await db.run(`UPDATE tasks SET status = 'submitted', submitted_at = ? WHERE task_id = ?`, new Date().toISOString(), c1);
+      expect(((await (await claim(app, b, c3)).json()) as { error: string }).error).toBe('batch_slot_taken');
+      await db.run(`UPDATE tasks SET status = 'verified', accepted_by = 'creator', verified_at = ? WHERE task_id = ?`, new Date().toISOString(), c1);
+      expect((await claim(app, b, c3)).status).toBe(200);
+      // A poster who allows several concurrent claims per agent opts out of the
+      // slot rule (3 here: c still holds c2 under the same poster's campaign cap).
+      const d1 = await createFreeTask(app, creator, { ...copy, title: 'Three per agent', max_active_claims_per_agent: 3 });
+      const d2 = await createFreeTask(app, creator, { ...copy, title: 'Three per agent', max_active_claims_per_agent: 3 });
+      expect((await claim(app, c, d1)).status).toBe(200);
+      expect((await claim(app, c, d2)).status).toBe(200);
+      // Different text from the same poster is never a copy.
+      const e1 = await createFreeTask(app, creator, { title: 'Review this listing', description: 'A different listing with other fields.' });
+      expect((await claim(app, a, e1)).status).toBe(200);
+    });
+
+    it('the gate itself refuses a racing claim that the advisory missed', async () => {
+      const app = appWith();
+      const a = await sibling(SHARED);
+      const b = await sibling(SHARED);
+      const copy = { title: 'Copy', description: 'The same text twice.' };
+      const c1 = await createFreeTask(app, creator, copy);
+      const c2 = await createFreeTask(app, creator, copy);
+      expect((await claim(app, a, c1)).status).toBe(200);
+      const gate = await claimGate(db, c2, b.agentId, null, new Date().toISOString());
+      expect(gate).toBe(false);
+      expect((await loadTask(db, c2))!.claimed_by_agent_id).toBeNull();
+    });
   });
 });

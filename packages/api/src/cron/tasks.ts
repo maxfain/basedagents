@@ -65,9 +65,11 @@ export async function runTaskCron(db: DBAdapter, env: Bindings, nowIso: string =
     escrow_swept: 0, escrow_stuck: 0,
   };
 
+  // Every timer SELECT below skips held tasks (moderation IS NULL): a hold
+  // pauses the task, and releaseTask shifts the timers by the time on hold.
   // 1. Auto-accept
   const due = await db.all<{ task_id: string }>(
-    `SELECT task_id FROM tasks WHERE status = 'submitted' AND disputed_at IS NULL
+    `SELECT task_id FROM tasks WHERE status = 'submitted' AND disputed_at IS NULL AND moderation IS NULL
        AND auto_release_at IS NOT NULL AND auto_release_at <= ? LIMIT ?`,
     nowIso, BATCH,
   );
@@ -98,7 +100,7 @@ export async function runTaskCron(db: DBAdapter, env: Bindings, nowIso: string =
   // again (event-driven, one-shot — excluding the ex-claimer so they don't just
   // re-grab and sit on it). Never touches payment columns (nothing was authorized).
   const staleClaims = await db.all<{ task_id: string }>(
-    `SELECT task_id FROM tasks WHERE status = 'claimed'
+    `SELECT task_id FROM tasks WHERE status = 'claimed' AND moderation IS NULL
        AND claim_expires_at IS NOT NULL AND claim_expires_at <= ? LIMIT ?`,
     nowIso, BATCH,
   );
@@ -142,7 +144,7 @@ export async function runTaskCron(db: DBAdapter, env: Bindings, nowIso: string =
   // moving in never occupies the batch: 50 rows the gate refuses every tick
   // would starve every other due task behind them.
   const staleOpen = await db.all<{ task_id: string }>(
-    `SELECT task_id FROM tasks WHERE status = 'open'
+    `SELECT task_id FROM tasks WHERE status = 'open' AND moderation IS NULL
        AND expires_at IS NOT NULL AND expires_at <= ?
        AND payment_status NOT IN ('authorized','settling','settled')
        AND NOT (escrow = 1 AND escrow_status = 'funding' AND settle_broadcast = 1)

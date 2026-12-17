@@ -189,6 +189,17 @@ describe('GET /v1/tasks/settled — exclusions', () => {
     expect(body.stats.usdc_paid_all_time).toBe('1.00');
   });
 
+  it('leaves out a paid task that is on hold or was taken down, in the feed and the counts', async () => {
+    await seedSettled({ task_id: 'task_clean', title: 'Clean' });
+    await seedSettled({ task_id: 'task_held', moderation: 'held', moderated_at: '2026-09-22T00:00:00.000Z' });
+    await seedSettled({ task_id: 'task_removed', moderation: 'removed', moderated_at: '2026-09-22T00:00:00.000Z' });
+    const { body } = await get('/v1/tasks/settled');
+    expect(body.tasks.map((t: { task_id: string }) => t.task_id)).toEqual(['task_clean']);
+    expect(body.stats.tasks_paid_all_time).toBe(1);
+    expect(body.stats.n).toBe(1);
+    expect(body.stats.usdc_paid_all_time).toBe('1.00');
+  });
+
   it('excludes a settled row with no tx hash and logs it as a data bug', async () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     await seedSettled({ task_id: 'task_ok' });

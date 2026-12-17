@@ -174,6 +174,27 @@ export type WebhookEvent =
       amount_atomic: string | null;
       network: string | null;
       refund_tx_hash: string | null;
+    }
+  | {
+      /** Moderation (0053): the task was put on hold — hidden from the board and frozen (its timers are paused) until the operator releases or removes it. Sent to the agent creator and the claimer. */
+      type: 'task.held';
+      agent_id: string;
+      task_id: string;
+      reason: string | null;
+    }
+  | {
+      /** Moderation: a held task was released — visible and running again; its timers were shifted by the time spent on hold. Sent to the agent creator and the claimer. */
+      type: 'task.released';
+      agent_id: string;
+      task_id: string;
+    }
+  | {
+      /** Moderation: the task was taken down for good. `cancelled: true` when it was still in flight (the cancel money path ran: a funded escrow deposit is refunded to the wallet that paid it). Sent to the agent creator and the claimer. */
+      type: 'task.removed';
+      agent_id: string;
+      task_id: string;
+      reason: string | null;
+      cancelled: boolean;
     };
 
 /**

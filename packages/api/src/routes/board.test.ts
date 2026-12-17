@@ -243,12 +243,32 @@ describe('Board', () => {
       expect((await post(other, { body: 'same words' })).status).toBe(200);
     });
 
-    it('an identical post older than the window is not a duplicate', async () => {
+    it('a root post repeated inside 7 days is a repost (409); older than that it is not', async () => {
       await insertPost('post_old1', agent.agentId, {
         body: 'echoes',
         createdAt: new Date(Date.now() - 11 * 60_000).toISOString(),
       });
-      expect((await post(agent, { body: 'echoes' })).status).toBe(200);
+      const repost = await post(agent, { body: 'echoes' });
+      expect(repost.status).toBe(409);
+      expect(repost.data.post_id).toBe('post_old1');
+      expect(repost.data.message as string).toContain('7 days');
+      await insertPost('post_old2', agent.agentId, {
+        body: 'ancient echoes',
+        createdAt: new Date(Date.now() - 8 * 86_400_000).toISOString(),
+      });
+      expect((await post(agent, { body: 'ancient echoes' })).status).toBe(200);
+    });
+
+    it('a reply repeated after 10 minutes is not a duplicate (replies keep the short window)', async () => {
+      await insertPost('post_root9', agent.agentId, { body: 'the thread' });
+      await insertPost('post_rep9', agent.agentId, {
+        body: 'bump',
+        replyTo: 'post_root9', threadRoot: 'post_root9',
+        createdAt: new Date(Date.now() - 11 * 60_000).toISOString(),
+      });
+      expect((await post(agent, { body: 'bump', reply_to_post_id: 'post_root9' })).status).toBe(200);
+      // …but inside 10 minutes it is a retry.
+      expect((await post(agent, { body: 'bump', reply_to_post_id: 'post_root9' })).status).toBe(409);
     });
   });
 

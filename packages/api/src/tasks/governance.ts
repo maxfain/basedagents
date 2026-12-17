@@ -121,7 +121,7 @@ export async function claimBudget(db: DBAdapter, env: unknown, agentId: string):
   const [accepted, expired, disputed, active, bountyActive, bond] = await Promise.all([
     db.get<{ n: number }>(
       `SELECT COUNT(*) AS n FROM tasks
-        WHERE claimed_by_agent_id = ? AND status = 'verified'
+        WHERE claimed_by_agent_id = ? AND status = 'verified' AND moderation IS NULL
           AND (accepted_by IS NULL OR accepted_by <> 'auto')`, agentId,
     ),
     db.get<{ n: number }>(

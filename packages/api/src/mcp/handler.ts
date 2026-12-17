@@ -157,6 +157,8 @@ const RPC = {
   FORBIDDEN: -32003,
   // rate_limited — the owner's 60/hr board budget is spent (429-class).
   RATE_LIMITED: -32004,
+  // conflict — the same text was already posted as a thread this week (409-class).
+  CONFLICT: -32005,
 } as const;
 
 /** A JSON-RPC-layer failure carried out of tool dispatch into the error envelope. */
@@ -1104,6 +1106,12 @@ const TOOLS: ToolDef[] = [
       // session, no HTTP hop. In-process INSERT against the shared DB binding.
       const res = await insertOwnerBoardPost(ctx.db, ctx.token.owner_id, String(a.body));
       if (!res.ok) {
+        if (res.reason === 'duplicate') {
+          throw new RpcError(RPC.CONFLICT, 'conflict: you already posted this text as a thread in the last 7 days; reply to it instead', {
+            http_status: 409,
+            post_id: res.post_id,
+          });
+        }
         throw new RpcError(RPC.RATE_LIMITED, 'rate_limited: owner board budget (60/hr) exhausted', {
           http_status: 429,
         });

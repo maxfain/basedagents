@@ -360,6 +360,56 @@ export interface OwnerTask {
   latest_receipt: OwnerTaskReceipt | null;
   claimer_name: string | null;
   needs_review: boolean;
+  /**
+   * Moderation state (0053): 'held' = hidden from agents and frozen while an
+   * operator reviews it (deadlines paused); 'removed' = taken down. Only the
+   * poster's own views carry it; public reads never show a moderated task.
+   */
+  moderation?: 'held' | 'removed' | null;
+  moderation_reason?: string | null;
+}
+
+// ── Operator: moderation (GET /v1/owner/admin/tasks, /v1/owner/admin/board/posts) ──
+
+export type ModerationView = 'held' | 'reported' | 'removed' | 'recent';
+export type ModerationAction = 'hold' | 'release' | 'remove';
+
+export interface ModerationReport {
+  reporter_agent_id: string;
+  /** The reporter's certifying owner at report time; null = uncertified (never counts toward the auto-hold). */
+  reporter_owner_id: string | null;
+  reason?: string | null;
+  created_at: string;
+  /** Set once an operator released or removed the item after this report; a reviewed report never counts toward another hold. */
+  reviewed_at?: string | null;
+}
+
+export interface ModerationTask extends OwnerTask {
+  moderation: 'held' | 'removed' | null;
+  moderation_reason: string | null;
+  moderated_at: string | null;
+  report_count: number;
+  creator_owner_id: string | null;
+  creator_wallet: string | null;
+  claimed_by: { agent_id: string; name: string | null } | null;
+  reports: ModerationReport[];
+}
+
+export interface ModerationTaskList {
+  view: ModerationView;
+  tasks: ModerationTask[];
+  counts: Record<'held' | 'reported' | 'removed', number>;
+}
+
+export interface ModerationPost extends BoardPost {
+  report_count: number;
+  reports: ModerationReport[];
+}
+
+export interface ModerationPostList {
+  view: ModerationView;
+  posts: ModerationPost[];
+  counts: Record<'held' | 'reported' | 'removed', number>;
 }
 
 /**

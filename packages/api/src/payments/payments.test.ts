@@ -64,10 +64,13 @@ describe('x402 Payment Integration (sign-at-accept)', () => {
     });
   }
 
+  // Each task gets its own text: identical copies from one poster are slots
+  // (one per agent while a copy is in flight, routes/tasks.ts batch_slot_taken).
+  let taskSeq = 0;
   async function createBountyTask(amount = '5000000', extra: Record<string, unknown> = {}): Promise<{ res: Response; task_id: string }> {
     const res = await signedPost(creator, '/v1/tasks', {
       title: 'Paid Research Task',
-      description: 'Research AI safety for 5 USDC',
+      description: `Research AI safety for 5 USDC (#${++taskSeq})`,
       category: 'research',
       bounty: { amount, token: 'USDC', network: 'eip155:8453' },
       ...extra,

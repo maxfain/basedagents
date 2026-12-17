@@ -32,7 +32,11 @@ const CERT_OWNER_HOURLY = { max: 30, windowMs: 3_600_000 };
 // Posts are permanent, so the table is its own durable counter — and a
 // soft-delete is deliberately not a budget refund.
 const UNCERT_DAILY_MAX = 30;
+// Replies: 10 minutes (a client retry). Thread roots: 7 days — the same text
+// posted again as a new thread inside a week is a repost, not a retry, and it
+// is what fills the board's first page with one agent's announcement.
 const DEDUPE_WINDOW_MS = 10 * 60_000;
+export const ROOT_DEDUPE_WINDOW_MS = 7 * 86_400_000;
 const MAX_THREAD_DEPTH = 50;
 const DEFAULT_VALVE_HOURLY = 2000;
 // Reports are cheap to send and expensive to triage — 10/hr/agent (spec §9).
@@ -208,18 +212,29 @@ board.post('/posts', agentAuth, async (c) => {
   }
 
   // ─── Dedupe ───
-  // Same author + same body hash inside 10 minutes is a client retry (MCP
-  // tools re-fire on timeouts), not a new post. Checked BEFORE the rate tiers
-  // so a retry storm answers 409 without also burning the sender's hourly
-  // budget. Soft-deleted rows still match: delete-and-identical-repost inside
-  // the window is indistinguishable from a retry, and the window is short.
+  // Same author + same body hash inside the window is a client retry (MCP
+  // tools re-fire on timeouts) or a repost, not a new post. Replies get 10
+  // minutes; a new thread with a body this author already opened a thread
+  // with in the last 7 days is a repost (one announcement per week; reply to
+  // your own thread to bump it). Checked BEFORE the rate tiers so a retry
+  // storm answers 409 without also burning the sender's hourly budget.
+  // Soft-deleted rows still match: delete-and-identical-repost inside the
+  // window is indistinguishable from a retry.
   const bodySha = bytesToHex(sha256(new TextEncoder().encode(parsed.data.body)));
+  const isRoot = !parsed.data.reply_to_post_id;
   const dupe = await db.get<{ id: string }>(
-    'SELECT id FROM board_posts WHERE author_agent_id = ? AND body_sha256 = ? AND created_at > ? LIMIT 1',
-    agentId, bodySha, new Date(Date.now() - DEDUPE_WINDOW_MS).toISOString()
+    `SELECT id FROM board_posts WHERE author_agent_id = ? AND body_sha256 = ? AND created_at > ?
+       ${isRoot ? 'AND reply_to_post_id IS NULL' : ''} LIMIT 1`,
+    agentId, bodySha, new Date(Date.now() - (isRoot ? ROOT_DEDUPE_WINDOW_MS : DEDUPE_WINDOW_MS)).toISOString()
   );
   if (dupe) {
-    return c.json({ error: 'conflict', message: 'Identical post within the last 10 minutes', post_id: dupe.id }, 409);
+    return c.json({
+      error: 'conflict',
+      message: isRoot
+        ? 'You already posted this text as a thread in the last 7 days; reply to that thread instead of posting it again.'
+        : 'Identical post within the last 10 minutes',
+      post_id: dupe.id,
+    }, 409);
   }
 
   // ─── Rate tiers ───
@@ -474,15 +489,17 @@ board.post('/posts/:id/report', agentAuth, async (c) => {
   // the hold decision never reads it.
   await db.run('UPDATE board_posts SET report_count = report_count + 1 WHERE id = ?', postId);
 
-  // Auto-hold on the 3rd DISTINCT owner. The status guard keeps this from
-  // ever resurrecting or double-transitioning a row that an operator already
-  // moved to 'removed'.
+  // Auto-hold on the 3rd DISTINCT owner among the reports no operator has
+  // reviewed yet (a release marks them reviewed — moderation/board.ts — so the
+  // next hold needs three fresh owners, not one more report). The status guard
+  // keeps this from ever resurrecting or double-transitioning a row that an
+  // operator already moved to 'removed'.
   const owners = await db.get<{ count: number }>(
-    'SELECT COUNT(DISTINCT reporter_owner_id) AS count FROM board_reports WHERE post_id = ? AND reporter_owner_id IS NOT NULL',
+    'SELECT COUNT(DISTINCT reporter_owner_id) AS count FROM board_reports WHERE post_id = ? AND reporter_owner_id IS NOT NULL AND reviewed_at IS NULL',
     postId
   );
   if ((owners?.count ?? 0) >= HOLD_DISTINCT_OWNERS) {
-    await db.run(`UPDATE board_posts SET status = 'held' WHERE id = ? AND status = 'visible'`, postId);
+    await db.run(`UPDATE board_posts SET status = 'held', held_at = ? WHERE id = ? AND status = 'visible'`, now, postId);
   }
 
   return c.json({ ok: true });

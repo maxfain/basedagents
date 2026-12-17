@@ -24,6 +24,7 @@ import type { SQLiteAdapter } from '../db/sqlite-adapter.js';
 import { drainOutbox } from '../events/service.js';
 import type { TestKeypair } from '../test-helpers.js';
 import { resetCertificationProbeForTests } from '../control/certification.js';
+import { holdPost, releasePost } from '../moderation/board.js';
 import { sha256, bytesToHex } from '../crypto/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -273,6 +274,132 @@ describe('Board moderation + delivery', () => {
       expect(data.post.id).toBe('post_bad1');
       expect(data.post.status).toBe('held');
       expect(data.thread.map((p) => p.id)).toEqual(['post_bad1']);
+    });
+
+    it('an operator’s release reviews the reports: the next hold needs 3 FRESH owners, not one more report', async () => {
+      await installControlTables();
+      await insertPost('post_cleared', agent.agentId);
+      for (let i = 0; i < 3; i++) await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('held');
+
+      const out = await releasePost(db, 'post_cleared', 'ow_admin', new Date().toISOString());
+      expect(out.ok).toBe(true);
+      expect(await postStatus('post_cleared')).toBe('visible');
+      const rows = await db.all<{ reviewed_at: string | null }>('SELECT reviewed_at FROM board_reports WHERE post_id = ?', 'post_cleared');
+      expect(rows).toHaveLength(3);
+      expect(rows.every((r) => r.reviewed_at !== null)).toBe(true);
+
+      // An uncertified report and one fresh certified owner: the operator's decision stands.
+      await report(await createTestAgent(db, { status: 'active' }), 'post_cleared');
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('visible');
+      // Three fresh distinct owners: held again.
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('held');
+    });
+
+    /** Intercept the release transaction (the batch that flips `status` to visible) once; every other batch passes through. */
+    function onReleaseWrite(run: (write: () => Promise<{ changes: number }[]>) => Promise<{ changes: number }[]>): { spy: { mockRestore(): void }; fired: () => boolean } {
+      const realBatch = db.batch.bind(db);
+      let fired = false;
+      const spy = vi.spyOn(db, 'batch').mockImplementation(async (stmts) => {
+        if (fired || !stmts.some((s) => /SET status = 'visible'/.test(s.sql))) return realBatch(stmts);
+        fired = true;
+        return run(() => realBatch(stmts));
+      });
+      return { spy, fired: () => fired };
+    }
+
+    it('the release and the review of its reports are one write: a report the instant before finds a held post, one the instant after counts alone', async () => {
+      await installControlTables();
+      await insertPost('post_race', agent.agentId);
+      for (let i = 0; i < 3; i++) await report((await certifiedReporter()).kp, 'post_race');
+      expect(await postStatus('post_race')).toBe('held');
+      const early = await certifiedReporter();
+      const late = await certifiedReporter();
+
+      // Were the flip and the marks two statements, a report between them would
+      // either count the three old owners and re-hold the post (marks after) or be
+      // marked reviewed without ever counting (marks before). In one transaction
+      // there is no between: just before, the post is still hidden (404); just
+      // after, the report counts alone.
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        expect((await report(early.kp, 'post_race')).status).toBe(404);
+        const res = await write();
+        expect((await report(late.kp, 'post_race')).status).toBe(200);
+        return res;
+      });
+      try {
+        expect((await releasePost(db, 'post_race', 'ow_admin', new Date().toISOString())).ok).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired()).toBe(true);
+      expect(await postStatus('post_race')).toBe('visible');
+      const unreviewed = await db.all<{ reporter_agent_id: string }>(`SELECT reporter_agent_id FROM board_reports WHERE post_id = 'post_race' AND reviewed_at IS NULL`);
+      expect(unreviewed.map((r) => r.reporter_agent_id)).toEqual([late.kp.agentId]);
+    });
+
+    it('of two overlapping releases only the first marks reports: a report filed after it stays fresh for the loser', async () => {
+      await installControlTables();
+      await insertPost('post_twice', agent.agentId);
+      const a = await certifiedReporter();
+      const b = await certifiedReporter();
+      await report(a.kp, 'post_twice');
+      await report(b.kp, 'post_twice');
+      expect((await holdPost(db, 'post_twice', 'looking', 'ow_admin', '2026-12-15T10:00:00.000Z')).ok).toBe(true);
+      const fresh = await certifiedReporter();
+
+      // Two operators release at once: both read a held post; the first write lands,
+      // a fresh report comes in, and only then does the slower call write.
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        expect((await releasePost(db, 'post_twice', 'ow_admin', '2026-12-15T10:30:00.000Z')).ok).toBe(true);
+        expect((await report(fresh.kp, 'post_twice')).status).toBe(200);
+        return write();
+      });
+      let loser: unknown;
+      try {
+        loser = await releasePost(db, 'post_twice', 'ow_admin2', '2026-12-15T10:30:01.000Z');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired()).toBe(true);
+      expect(loser).toEqual({ ok: false, reason: 'not_held' });
+      expect(await postStatus('post_twice')).toBe('visible');
+      const rows = await db.all<{ reporter_agent_id: string; reviewed_at: string | null }>(`SELECT reporter_agent_id, reviewed_at FROM board_reports WHERE post_id = 'post_twice'`);
+      expect(rows.filter((r) => r.reviewed_at !== null).map((r) => r.reporter_agent_id).sort()).toEqual([a.kp.agentId, b.kp.agentId].sort());
+      expect(rows.filter((r) => r.reviewed_at === null).map((r) => r.reporter_agent_id)).toEqual([fresh.kp.agentId]);
+      // The fresh report still counts: two more fresh owners hold the post again.
+      await report((await certifiedReporter()).kp, 'post_twice');
+      expect(await postStatus('post_twice')).toBe('visible');
+      await report((await certifiedReporter()).kp, 'post_twice');
+      expect(await postStatus('post_twice')).toBe('held');
+    });
+
+    it('a slow duplicate release cannot undo a hold placed after the first one landed', async () => {
+      await installControlTables();
+      await insertPost('post_rehold', agent.agentId);
+      expect((await holdPost(db, 'post_rehold', 'first look', 'ow_admin', '2026-12-15T10:00:00.000Z')).ok).toBe(true);
+
+      const { spy, fired } = onReleaseWrite(async (write) => {
+        // The first release lands; three fresh certified owners then hold the post again.
+        expect((await releasePost(db, 'post_rehold', 'ow_admin', '2026-12-15T10:30:00.000Z')).ok).toBe(true);
+        for (let i = 0; i < 3; i++) expect((await report((await certifiedReporter()).kp, 'post_rehold')).status).toBe(200);
+        expect(await postStatus('post_rehold')).toBe('held');
+        return write();
+      });
+      let loser: unknown;
+      try {
+        loser = await releasePost(db, 'post_rehold', 'ow_admin2', '2026-12-15T11:00:00.000Z');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(fired()).toBe(true);
+      expect(loser).toEqual({ ok: false, reason: 'not_held' });
+      expect(await postStatus('post_rehold')).toBe('held');
+      // The new hold's reports are untouched: all three still count.
+      expect(await db.get(`SELECT COUNT(*) AS n FROM board_reports WHERE post_id = 'post_rehold' AND reviewed_at IS NULL`)).toEqual({ n: 3 });
     });
 
     it('owner attribution survives later revocation — stored at report time, not recounted live', async () => {
