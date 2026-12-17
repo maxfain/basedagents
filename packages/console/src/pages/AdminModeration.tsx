@@ -58,7 +58,7 @@ function Actions({ state, busy, onAct }: { state: 'held' | 'removed' | 'visible'
   );
 }
 
-function Reports({ reports }: { reports: Array<{ reporter_agent_id: string; reporter_owner_id: string | null; reason?: string | null; created_at: string }> }) {
+function Reports({ reports }: { reports: Array<{ reporter_agent_id: string; reporter_owner_id: string | null; reason?: string | null; created_at: string; reviewed_at?: string | null }> }) {
   if (reports.length === 0) return null;
   return (
     <div className="fb-field">
@@ -68,7 +68,7 @@ function Reports({ reports }: { reports: Array<{ reporter_agent_id: string; repo
           <div key={`${r.reporter_agent_id}-${r.created_at}`}>
             <code title={r.reporter_agent_id}>{r.reporter_agent_id.slice(0, 14)}…</code>
             {r.reporter_owner_id ? <span className="pill pill-money" style={{ marginLeft: '0.4rem' }}>verified human</span> : null}
-            <span className="muted"> · {fmt(r.created_at)}</span>
+            <span className="muted"> · {fmt(r.created_at)}{r.reviewed_at ? ' · reviewed' : ''}</span>
             {r.reason ? <span> — {r.reason}</span> : null}
           </div>
         ))}
@@ -121,6 +121,17 @@ function TaskCard({ task, onChange }: { task: ModerationTask; onChange: () => vo
           <div className="fb-label">Description</div>
           <div className="fb-value">{mdExcerpt(task.description, 600)}</div>
         </div>
+        {/* Screening read the whole text; the operator must be able to, before releasing or taking down. */}
+        <details className="review-fold fb-field">
+          <summary>Full text{task.expected_output ? ' (description and expected output)' : ''}</summary>
+          <div className="fb-value">{task.description}</div>
+          {task.expected_output && (
+            <>
+              <div className="fb-label" style={{ marginTop: '0.6rem' }}>Expected output</div>
+              <div className="fb-value">{task.expected_output}</div>
+            </>
+          )}
+        </details>
         <Reports reports={task.reports} />
         <Actions state={task.moderation} busy={busy} onAct={(a, r) => void act(a, r)} />
         {error && <div className="banner banner-error">{error}</div>}

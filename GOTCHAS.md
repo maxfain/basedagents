@@ -136,8 +136,9 @@ Moderation lives in columns migration `0053_task_moderation.sql` adds, and
 every task gate reads them (`moderation IS NULL`), so a Worker deployed before
 the migration is applied answers every task read and write with
 `no such column: moderation`. Order: `npx wrangler d1 migrations apply
-agent-registry --remote` (0053 and 0054 — the latter arms a 7-day window on
-legacy claims that had none), then `npx wrangler deploy --name
+agent-registry --remote` (0053, 0054 and 0055 — 0054 arms a 7-day window on
+legacy claims that had none; 0055 adds the column the daily reputation job
+orders by), then `npx wrangler deploy --name
 agent-registry-api`. Then act with the `ADMIN_SECRET` bearer:
 
 ```bash

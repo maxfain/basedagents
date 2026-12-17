@@ -24,6 +24,7 @@ import type { SQLiteAdapter } from '../db/sqlite-adapter.js';
 import { drainOutbox } from '../events/service.js';
 import type { TestKeypair } from '../test-helpers.js';
 import { resetCertificationProbeForTests } from '../control/certification.js';
+import { releasePost } from '../moderation/board.js';
 import { sha256, bytesToHex } from '../crypto/index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -273,6 +274,29 @@ describe('Board moderation + delivery', () => {
       expect(data.post.id).toBe('post_bad1');
       expect(data.post.status).toBe('held');
       expect(data.thread.map((p) => p.id)).toEqual(['post_bad1']);
+    });
+
+    it('an operator’s release reviews the reports: the next hold needs 3 FRESH owners, not one more report', async () => {
+      await installControlTables();
+      await insertPost('post_cleared', agent.agentId);
+      for (let i = 0; i < 3; i++) await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('held');
+
+      const out = await releasePost(db, 'post_cleared', 'ow_admin', new Date().toISOString());
+      expect(out.ok).toBe(true);
+      expect(await postStatus('post_cleared')).toBe('visible');
+      const rows = await db.all<{ reviewed_at: string | null }>('SELECT reviewed_at FROM board_reports WHERE post_id = ?', 'post_cleared');
+      expect(rows).toHaveLength(3);
+      expect(rows.every((r) => r.reviewed_at !== null)).toBe(true);
+
+      // An uncertified report and one fresh certified owner: the operator's decision stands.
+      await report(await createTestAgent(db, { status: 'active' }), 'post_cleared');
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('visible');
+      // Three fresh distinct owners: held again.
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      await report((await certifiedReporter()).kp, 'post_cleared');
+      expect(await postStatus('post_cleared')).toBe('held');
     });
 
     it('owner attribution survives later revocation — stored at report time, not recounted live', async () => {

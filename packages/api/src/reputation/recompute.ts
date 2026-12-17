@@ -7,9 +7,15 @@
  * an auto-accepted delivery stops counting once the buyer never pays and a
  * moderated task stops counting at all — none of which fires a recompute.
  * So once a day every agent with a task outcome in the last
- * RECOMPUTE_WINDOW_DAYS is recomputed, oldest-updated first, bounded by
- * RECOMPUTE_MAX_AGENTS per run. The same job_runs claim/retry pattern as
- * acquisition retention (acquisition/capture.ts).
+ * RECOMPUTE_WINDOW_DAYS is recomputed — an outcome being an acceptance, a
+ * cancel after a dispute or a moderation decision, whichever happened
+ * recently (an old acceptance on a task held today still qualifies) —
+ * bounded by RECOMPUTE_MAX_AGENTS per run. With more candidates than that,
+ * the run takes the never-recomputed and the stalest first
+ * (`agents.reputation_recomputed_at`, 0055, written by every recompute), so
+ * the rest follow on later days instead of the same agents every day. The
+ * same job_runs claim/retry pattern as acquisition retention
+ * (acquisition/capture.ts).
  */
 import type { DBAdapter } from '../db/adapter.js';
 import { recomputeReputation } from '../tasks/service.js';
@@ -20,16 +26,25 @@ const MAX_ATTEMPTS = 3;
 const STALE_RUNNING_MS = 15 * 60_000;
 const JOB = 'reputation_recompute';
 
-/** Recompute every agent with a delivery outcome inside the window. Returns how many were recomputed. */
+/**
+ * Recompute every agent with a delivery outcome inside the window, the
+ * never-recomputed and stalest first, at most `limit` of them. Returns how
+ * many were recomputed.
+ */
 export async function recomputeRecentDeliverers(db: DBAdapter, nowIso: string, limit = RECOMPUTE_MAX_AGENTS): Promise<number> {
   const cutoff = new Date(Date.parse(nowIso) - RECOMPUTE_WINDOW_DAYS * 86_400_000).toISOString();
+  // Each timestamp is tested on its own: COALESCE would let an old verified_at
+  // hide a fresh moderated_at and skip exactly the agent whose task was just held.
   const rows = await db.all<{ agent_id: string }>(
-    `SELECT DISTINCT claimed_by_agent_id AS agent_id FROM tasks
-     WHERE claimed_by_agent_id IS NOT NULL
-       AND (status = 'verified' OR (status = 'cancelled' AND disputed_at IS NOT NULL) OR moderation IS NOT NULL)
-       AND COALESCE(verified_at, cancelled_at, moderated_at, created_at) >= ?
-     LIMIT ?`,
-    cutoff, limit,
+    `SELECT t.claimed_by_agent_id AS agent_id
+       FROM tasks t JOIN agents a ON a.id = t.claimed_by_agent_id
+      WHERE t.claimed_by_agent_id IS NOT NULL
+        AND (t.status = 'verified' OR (t.status = 'cancelled' AND t.disputed_at IS NOT NULL) OR t.moderation IS NOT NULL)
+        AND (t.verified_at >= ? OR t.cancelled_at >= ? OR t.moderated_at >= ?)
+      GROUP BY t.claimed_by_agent_id
+      ORDER BY (a.reputation_recomputed_at IS NOT NULL), a.reputation_recomputed_at ASC, t.claimed_by_agent_id ASC
+      LIMIT ?`,
+    cutoff, cutoff, cutoff, limit,
   );
   let n = 0;
   for (const { agent_id } of rows) {

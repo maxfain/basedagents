@@ -16,6 +16,7 @@ import type { SQLiteAdapter } from '../db/sqlite-adapter.js';
 import type { Bindings } from '../types/index.js';
 import { resetCertificationProbeForTests } from '../control/certification.js';
 import { holdTask, releaseTask, removeTask, reportTask, listTasksForModeration, moderationCounts } from './tasks.js';
+import { fundEscrowTask } from '../payments/escrow.js';
 import { loadTask, isoPlus } from '../tasks/service.js';
 import { runTaskCron } from '../cron/tasks.js';
 import { enablePaymentsForTests, resetPaymentsForTests } from '../payments/test-fixtures.js';
@@ -111,6 +112,43 @@ describe('task moderation', () => {
       expect(queue.map((t) => t.task_id)).toEqual([taskId]);
       expect(queue[0]).toMatchObject({ moderation: 'held', report_count: 0, creator_owner_id: null });
       expect(await moderationCounts(db)).toEqual({ held: 1, reported: 0, removed: 0 });
+    });
+
+    it('drops the task from the deliverer’s record at once, and a release puts it back', async () => {
+      const { taskId } = await createTask();
+      await claim(worker, taskId);
+      await submit(worker, taskId);
+      expect((await signed(creator, 'POST', `/v1/tasks/${taskId}/accept`, { note: 'ok' })).status).toBe(200);
+      const score = async () => (await db.get<{ reputation_score: number }>('SELECT reputation_score FROM agents WHERE id = ?', worker.agentId))!.reputation_score;
+      const earned = await score();
+      expect(earned).toBeGreaterThan(0);
+
+      expect((await holdTask(db, ENV, taskId, 'looking into it', OPERATOR, new Date().toISOString())).ok).toBe(true);
+      expect(await score()).toBe(0); // not at the next daily run: now
+
+      expect((await releaseTask(db, ENV, taskId, OPERATOR, new Date().toISOString())).ok).toBe(true);
+      expect(await score()).toBeCloseTo(earned, 6);
+    });
+
+    it('a held escrow task takes no deposit: 409 task_held from the fund route and from fundEscrowTask itself', async () => {
+      const { taskId } = await createTask();
+      // An escrow task whose deposit failed, as the cron leaves it (`unfunded`): the one state POST /fund serves.
+      await db.run(
+        `UPDATE tasks SET escrow = 1, escrow_status = 'unfunded', bounty_amount = '1000000', bounty_token = 'USDC', bounty_network = 'eip155:8453', payment_status = 'failed' WHERE task_id = ?`,
+        taskId,
+      );
+      expect((await holdTask(db, ENV, taskId, 'review', OPERATOR, new Date().toISOString())).ok).toBe(true);
+
+      const viaRoute = await signed(creator, 'POST', `/v1/tasks/${taskId}/fund`);
+      expect(viaRoute.status).toBe(409);
+      expect(viaRoute.data).toMatchObject({ error: 'task_held', moderation: 'held' });
+
+      const task = (await loadTask(db, taskId))!;
+      const direct = await fundEscrowTask(db, ENV, { kind: 'existing', task }, { rawHeader: null, nowIso: new Date().toISOString(), actor: { kind: 'agent', agentId: creator.agentId } });
+      expect(direct.status).toBe(409);
+      expect(direct.body).toMatchObject({ error: 'task_held' });
+      // Nothing was offered or written: the row is exactly as it was.
+      expect(await loadTask(db, taskId)).toMatchObject({ escrow_status: 'unfunded', payment_status: 'failed', moderation: 'held' });
     });
 
     it('a held open task cannot be claimed (409 task_held) and the gate refuses even a racing claim', async () => {
@@ -311,6 +349,38 @@ describe('task moderation', () => {
       expect(rows.find((r) => r.reporter_agent_id === uncertified.agentId)).toMatchObject({ reporter_owner_id: null, reason: 'spam' });
       const view = await listTasksForModeration(db, 'held');
       expect((view[0].reports as unknown[]).length).toBe(4);
+    });
+
+    it('an operator’s release reviews the reports: the next automatic hold needs three FRESH owners', async () => {
+      await installControlTables();
+      const { taskId } = await createTask();
+      for (const kp of [await certifiedAgent(), await certifiedAgent(), await certifiedAgent()]) expect((await report(kp, taskId)).data).toEqual({ ok: true });
+      expect((await loadTask(db, taskId))!.moderation).toBe('held');
+
+      const released = await releaseTask(db, ENV, taskId, OPERATOR, new Date().toISOString());
+      expect(released.ok).toBe(true);
+      const reviewed = await db.all<{ reviewed_at: string | null }>('SELECT reviewed_at FROM task_reports WHERE task_id = ?', taskId);
+      expect(reviewed).toHaveLength(3);
+      expect(reviewed.every((r) => r.reviewed_at !== null)).toBe(true);
+
+      // One more report — uncertified, then a fresh certified owner — does not undo the operator.
+      expect((await report(await createTestAgent(db, { status: 'active' }), taskId, 'still spam')).data).toEqual({ ok: true });
+      expect((await report(await certifiedAgent(), taskId)).data).toEqual({ ok: true });
+      let row = (await loadTask(db, taskId))!;
+      expect(row.moderation).toBeNull();
+      expect(row.report_count).toBe(5);
+      // The reviewed rows show as such to the operator; the new ones do not.
+      const view = (await listTasksForModeration(db, 'reported'))[0];
+      const reports = view.reports as Array<{ reviewed_at: string | null }>;
+      expect(reports.filter((r) => r.reviewed_at !== null)).toHaveLength(3);
+      expect(reports.filter((r) => r.reviewed_at === null)).toHaveLength(2);
+
+      // Three fresh distinct owners hold it again.
+      expect((await report(await certifiedAgent(), taskId)).data).toEqual({ ok: true });
+      expect((await report(await certifiedAgent(), taskId)).data).toEqual({ ok: true });
+      row = (await loadTask(db, taskId))!;
+      expect(row.moderation).toBe('held');
+      expect(row.moderation_reason).toBe('reports: 3 distinct certified owners reported it');
     });
 
     it('three agents of ONE owner do not hold (sybil agents are one owner)', async () => {

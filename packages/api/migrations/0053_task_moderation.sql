@@ -35,11 +35,21 @@ ALTER TABLE tasks ADD COLUMN moderated_at TEXT;
 ALTER TABLE tasks ADD COLUMN report_count INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_tasks_moderation ON tasks(moderation) WHERE moderation IS NOT NULL;
 
+--
+-- reviewed_at: set on every report of a task (or post) when an operator
+-- releases or removes it. The auto-hold threshold counts only reports with
+-- reviewed_at IS NULL, so a release is final until THREE FRESH distinct
+-- owners report again — otherwise the reports that caused the first hold
+-- would still be on the books and a single new report, from anyone, would
+-- re-hold a task the operator had just cleared. board_reports (0033) gets
+-- the same column for the same reason, now that a held post can be released.
 CREATE TABLE IF NOT EXISTS task_reports (
   task_id TEXT NOT NULL REFERENCES tasks(task_id),
   reporter_agent_id TEXT NOT NULL,
   reporter_owner_id TEXT,                     -- resolved at report time; NULL if uncertified
   reason TEXT,
   created_at TEXT NOT NULL,
+  reviewed_at TEXT,                           -- set when an operator released or removed the task
   PRIMARY KEY (task_id, reporter_agent_id)
 );
+ALTER TABLE board_reports ADD COLUMN reviewed_at TEXT;

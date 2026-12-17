@@ -84,7 +84,8 @@ export function unpaidAcceptancesBody(view: OverdueView): Record<string, unknown
   const n = view.count;
   return {
     error: 'unpaid_acceptances',
-    message: `You have ${n} accepted bounty task${n === 1 ? '' : 's'} unpaid for more than ${view.grace_days} day${view.grace_days === 1 ? '' : 's'} (oldest: ${view.oldest_task_id}). Pay or cancel ${n === 1 ? 'it' : 'them'} before posting another bounty that is paid at accept, or post with escrow (the bounty is deposited now and released when you accept).`,
+    // An accepted task cannot be cancelled (cancelRefusal: already_accepted), so the only remedies are paying or escrow.
+    message: `You have ${n} accepted bounty task${n === 1 ? '' : 's'} unpaid for more than ${view.grace_days} day${view.grace_days === 1 ? '' : 's'} (oldest: ${view.oldest_task_id}). Pay ${n === 1 ? 'it' : 'them'} before posting another bounty that is paid at accept, or post with escrow (the bounty is deposited now and released when you accept).`,
     unpaid: n,
     oldest_task_id: view.oldest_task_id,
     oldest_verified_at: view.oldest_verified_at,

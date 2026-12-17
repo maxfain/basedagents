@@ -120,6 +120,21 @@ export async function fundEscrowTask(db: DBAdapter, env: Bindings, target: FundT
   const taskId = target.task.task_id;
   /** The row being re-funded (null when creating). */
   const existing: TaskRow | null = target.kind === 'existing' ? target.task : null;
+  // A task on hold takes no deposit and a removed one is down for good (0053): refused before any
+  // 402 is offered, whichever route asked. The UPDATE below carries the same predicate for the race.
+  if (existing?.moderation) {
+    const held = existing.moderation === 'held';
+    return {
+      status: 409,
+      body: {
+        error: held ? 'task_held' : 'task_removed',
+        message: held
+          ? 'This task is on hold while it is reviewed; it cannot be funded until it is released.'
+          : 'This task was taken down; it cannot be funded.',
+        moderation: existing.moderation,
+      },
+    };
+  }
   // `let`: with several offered networks, the network is the one the payer signed for (below).
   let bounty = target.kind === 'new'
     ? target.task.bounty
@@ -267,7 +282,7 @@ export async function fundEscrowTask(db: DBAdapter, env: Bindings, target: FundT
            payment_status = 'authorized', payment_signature = ?, payment_requirements = ?, payment_payer = ?, payment_nonce = ?,
            payment_expires_at = ?, payment_verified = 1, payment_settled = 0, payment_tx_hash = NULL, settled_at = NULL,
            settle_attempts = 0, settle_broadcast = 0, settle_started_at = NULL, settle_next_at = ?, last_settle_error = NULL, last_settle_class = NULL
-         WHERE task_id = ? AND status = 'open' AND escrow = 1 AND escrow_status = 'unfunded'
+         WHERE task_id = ? AND status = 'open' AND escrow = 1 AND escrow_status = 'unfunded' AND moderation IS NULL
            AND payment_status IN ('pending','failed','expired')
            AND (settle_broadcast = 0 OR payment_status = 'expired' OR last_settle_class IN (${REAUTH_CLASSES.map((cls) => `'${cls}'`).join(',')}))`,
         house.address, encrypted, JSON.stringify(requirements), payer, nonce, expiresAt, now, taskId,

@@ -64,6 +64,39 @@ describe('runReputationRecompute', () => {
     expect(await score(flagged.agentId)).toBe(0);
   });
 
+  it('a task held today counts as an outcome even when its acceptance is older than the window', async () => {
+    const buyer = await createTestAgent(db, { reputationScore: 0 });
+    const agent = await createTestAgent(db, { reputationScore: 0.5 });
+    const ancient = new Date(NOW.getTime() - (RECOMPUTE_WINDOW_DAYS + 30) * 86_400_000).toISOString();
+    // COALESCE(verified_at, …) would pick the old acceptance and skip this agent.
+    await seedDelivered(agent.agentId, buyer.agentId, { accepted_by: 'creator', verified_at: ancient, created_at: ancient, moderation: 'held', moderated_at: NOW.toISOString() });
+    expect(await recomputeRecentDeliverers(db, NOW.toISOString())).toBe(1);
+    expect(await score(agent.agentId)).toBe(0);
+  });
+
+  it('with more candidates than the per-run cap, the never-recomputed and stalest agents go first', async () => {
+    const buyer = await createTestAgent(db, { reputationScore: 0 });
+    const fresh = await createTestAgent(db, { reputationScore: 0.3 });
+    const stale = await createTestAgent(db, { reputationScore: 0.3 });
+    const never = await createTestAgent(db, { reputationScore: 0.3 });
+    for (const a of [fresh, stale, never]) await seedDelivered(a.agentId, buyer.agentId, { accepted_by: 'auto', payment_status: 'pending', bounty_amount: '250000' });
+    await db.run('UPDATE agents SET reputation_recomputed_at = ? WHERE id = ?', new Date(NOW.getTime() - 60_000).toISOString(), fresh.agentId);
+    await db.run('UPDATE agents SET reputation_recomputed_at = ? WHERE id = ?', new Date(NOW.getTime() - 86_400_000).toISOString(), stale.agentId);
+    const stamp = async (id: string) => (await db.get<{ reputation_recomputed_at: string | null }>('SELECT reputation_recomputed_at FROM agents WHERE id = ?', id))!.reputation_recomputed_at;
+
+    expect(await recomputeRecentDeliverers(db, NOW.toISOString(), 1)).toBe(1);
+    expect(await score(never.agentId)).toBe(0);
+    expect(await stamp(never.agentId)).not.toBeNull();
+    expect(await score(stale.agentId)).toBe(0.3); // not reached yet
+
+    expect(await recomputeRecentDeliverers(db, NOW.toISOString(), 1)).toBe(1);
+    expect(await score(stale.agentId)).toBe(0);
+    expect(await score(fresh.agentId)).toBe(0.3); // the most recently recomputed waits for the next run
+
+    expect(await recomputeRecentDeliverers(db, NOW.toISOString(), 1)).toBe(1);
+    expect(await score(fresh.agentId)).toBe(0);
+  });
+
   it('a failed or stale run is retried, up to three attempts', async () => {
     const day = '2026-12-15';
     await db.run(`INSERT INTO job_runs (job, run_key, status, attempts, ran_at) VALUES ('reputation_recompute', ?, 'failed', 1, ?)`, day, NOW.toISOString());

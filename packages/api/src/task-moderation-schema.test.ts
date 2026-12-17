@@ -1,8 +1,10 @@
 /**
  * Tests for migrations 0053_task_moderation.sql (tasks.moderation /
- * moderation_reason / moderated_at / report_count + task_reports) and
- * 0054_legacy_claim_windows.sql (arms claim_expires_at on claims that
- * predate the claim window of 0038).
+ * moderation_reason / moderated_at / report_count + task_reports, and
+ * reviewed_at on both report tables), 0054_legacy_claim_windows.sql (arms
+ * claim_expires_at on claims that predate the claim window of 0038) and
+ * 0055_reputation_recomputed_at.sql (the column the daily reputation job
+ * orders by).
  *
  * Same three-harness contract as board-schema.test.ts: the real files are
  * replayed the way node.ts does (full chain, one transaction per file), and
@@ -21,9 +23,10 @@ const MIGRATIONS_DIR = join(__dirname, '..', 'migrations');
 const SCHEMA_SQL = readFileSync(join(__dirname, 'db', 'schema.sql'), 'utf-8');
 const FILE_0053 = '0053_task_moderation.sql';
 const FILE_0054 = '0054_legacy_claim_windows.sql';
+const FILE_0055 = '0055_reputation_recomputed_at.sql';
 
 const MODERATION_COLUMNS = ['moderation', 'moderation_reason', 'moderated_at', 'report_count'];
-const REPORT_COLUMNS = ['task_id', 'reporter_agent_id', 'reporter_owner_id', 'reason', 'created_at'];
+const REPORT_COLUMNS = ['task_id', 'reporter_agent_id', 'reporter_owner_id', 'reason', 'created_at', 'reviewed_at'];
 
 function applyMigrations(db: Database.Database, files: string[]): void {
   for (const file of files) {
@@ -76,9 +79,12 @@ describe(`migration ${FILE_0053}`, () => {
   it('adds the moderation columns, the partial index and task_reports to an existing deploy', () => {
     const db = dbBefore(FILE_0053);
     for (const col of MODERATION_COLUMNS) expect(columnNames(db, 'tasks')).not.toContain(col);
+    expect(columnNames(db, 'board_reports')).not.toContain('reviewed_at');
     expect(() => applyMigrations(db, [FILE_0053])).not.toThrow();
     for (const col of MODERATION_COLUMNS) expect(columnNames(db, 'tasks')).toContain(col);
     expect(columnNames(db, 'task_reports')).toEqual(REPORT_COLUMNS);
+    // The board's reports learn the same "reviewed" marker (a released post must not be re-held by its old reports).
+    expect(columnNames(db, 'board_reports')).toContain('reviewed_at');
     const idx = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_moderation'`).get();
     expect(idx).toBeTruthy();
   });
@@ -117,6 +123,27 @@ describe(`migration ${FILE_0053}`, () => {
       expect(columnNames(test, 'tasks')).toContain(col);
     }
     expect(columnNames(test, 'task_reports')).toEqual(REPORT_COLUMNS);
+    for (const h of [chain, test]) {
+      expect(columnNames(h, 'board_reports')).toContain('reviewed_at');
+      expect(columnNames(h, 'agents')).toContain('reputation_recomputed_at');
+    }
+  });
+});
+
+describe(`migration ${FILE_0055}`, () => {
+  it('is picked up by the node runner list, after 0054', () => {
+    const files = runnerMigrationFiles(MIGRATIONS_DIR);
+    expect(files).toContain(FILE_0055);
+    expect(files.indexOf(FILE_0055)).toBeGreaterThan(files.indexOf(FILE_0054));
+  });
+
+  it('adds agents.reputation_recomputed_at to an existing deploy, NULL for every agent', () => {
+    const db = dbBefore(FILE_0055);
+    insertAgent(db, 'ag_old');
+    expect(columnNames(db, 'agents')).not.toContain('reputation_recomputed_at');
+    expect(() => applyMigrations(db, [FILE_0055])).not.toThrow();
+    expect(columnNames(db, 'agents')).toContain('reputation_recomputed_at');
+    expect(db.prepare('SELECT reputation_recomputed_at FROM agents WHERE id = ?').get('ag_old')).toEqual({ reputation_recomputed_at: null });
   });
 });
 

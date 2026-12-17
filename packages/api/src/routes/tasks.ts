@@ -280,6 +280,9 @@ tasks.post('/:id/fund', agentAuth, async (c) => {
   const task = await loadTask(db, taskId);
   if (!task) return c.json({ error: 'not_found', message: 'Task not found' }, 404);
   if (!creatorMatches(task, actor)) return c.json({ error: 'forbidden', message: 'Only the task creator can fund the escrow' }, 403);
+  // A held task takes no deposit (and a removed one is cancelled): fundEscrowTask's own guard answers the same, this is the friendly refusal.
+  const moderated = moderationRefusal(task);
+  if (moderated) return c.json(moderated.body, moderated.status);
   if (!task.escrow) return c.json({ error: 'invalid_state', message: 'This task does not use escrow; the bounty is paid when you accept the delivery.' }, 409);
 
   const outcome = await fundEscrowTask(db, c.env, { kind: 'existing', task }, { rawHeader: paymentHeader(c) ?? null, nowIso: new Date().toISOString(), actor });

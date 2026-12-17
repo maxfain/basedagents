@@ -14,10 +14,13 @@
  *            The row and its reports stay (the board is permanent).
  *
  * Each decision is one conditional UPDATE. The board tables carry no reason
- * column and this change adds no board migration, so the operator and their
- * reason are recorded as a funnel event (`board_post_held` /
- * `board_post_released` / `board_post_removed`, provider = the note); the
- * operator page does not read them back.
+ * column, so the operator and their reason are recorded as a funnel event
+ * (`board_post_held` / `board_post_released` / `board_post_removed`,
+ * provider = the note); the operator page does not read them back. The one
+ * board column 0053 adds is `board_reports.reviewed_at`: a release or a
+ * removal marks every report of the post reviewed, and the auto-hold in
+ * routes/board.ts counts only unreviewed reports — otherwise the reports
+ * that caused a hold would re-hold the post on the next report from anyone.
  */
 import type { DBAdapter } from '../db/adapter.js';
 import { authorSqlParts, mapPost, type PostRow } from '../routes/board.js';
@@ -42,9 +45,14 @@ async function loadPost(db: DBAdapter, postId: string): Promise<{ row: PostRow; 
   );
   if (!row) return null;
   const reports = await db.all<PostReportView>(
-    'SELECT reporter_agent_id, reporter_owner_id, created_at FROM board_reports WHERE post_id = ? ORDER BY created_at DESC LIMIT 20', postId,
+    'SELECT reporter_agent_id, reporter_owner_id, created_at, reviewed_at FROM board_reports WHERE post_id = ? ORDER BY created_at DESC LIMIT 20', postId,
   );
   return { row, reports };
+}
+
+/** The decision reviews every report so far: none of them counts toward the next automatic hold. */
+async function markReportsReviewed(db: DBAdapter, postId: string, nowIso: string): Promise<void> {
+  await db.run('UPDATE board_reports SET reviewed_at = ? WHERE post_id = ? AND reviewed_at IS NULL', nowIso, postId);
 }
 
 /** Hide a post (reversible). */
@@ -67,6 +75,7 @@ export async function releasePost(db: DBAdapter, postId: string, operator: strin
   if (current.status !== 'held') return { ok: false, reason: 'not_held' };
   const res = await db.run(`UPDATE board_posts SET status = 'visible' WHERE id = ? AND status = 'held'`, postId);
   if (res.changes !== 1) return { ok: false, reason: 'not_held' };
+  await markReportsReviewed(db, postId, nowIso);
   await recordFunnel(db, 'board_post_released', postId, note(operator, null, nowIso));
   const loaded = await loadPost(db, postId);
   return { ok: true, post: moderationPostShape(loaded!.row, loaded!.reports), status: 'visible' };
@@ -79,6 +88,7 @@ export async function removePost(db: DBAdapter, postId: string, reason: string |
   if (current.status === 'removed') return { ok: false, reason: 'already_removed' };
   const res = await db.run(`UPDATE board_posts SET status = 'removed' WHERE id = ? AND status IN ('visible','held')`, postId);
   if (res.changes !== 1) return { ok: false, reason: 'already_removed' };
+  await markReportsReviewed(db, postId, nowIso);
   await recordFunnel(db, 'board_post_removed', postId, note(operator, reason, nowIso));
   const loaded = await loadPost(db, postId);
   return { ok: true, post: moderationPostShape(loaded!.row, loaded!.reports), status: 'removed' };
@@ -93,6 +103,8 @@ export interface PostReportView {
   reporter_agent_id: string;
   reporter_owner_id: string | null;
   created_at: string;
+  /** Set when an operator released or removed the post after this report; a reviewed report never counts toward another hold. */
+  reviewed_at: string | null;
 }
 
 /**
@@ -119,12 +131,12 @@ export async function listPostsForModeration(db: DBAdapter, view: PostModeration
   const reports = new Map<string, PostReportView[]>();
   if (ids.length > 0) {
     const reportRows = await db.all<PostReportView & { post_id: string }>(
-      `SELECT post_id, reporter_agent_id, reporter_owner_id, created_at FROM board_reports
+      `SELECT post_id, reporter_agent_id, reporter_owner_id, created_at, reviewed_at FROM board_reports
        WHERE post_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC`, ...ids,
     );
     for (const r of reportRows) {
       const list = reports.get(r.post_id) ?? [];
-      if (list.length < 20) list.push({ reporter_agent_id: r.reporter_agent_id, reporter_owner_id: r.reporter_owner_id, created_at: r.created_at });
+      if (list.length < 20) list.push({ reporter_agent_id: r.reporter_agent_id, reporter_owner_id: r.reporter_owner_id, created_at: r.created_at, reviewed_at: r.reviewed_at });
       reports.set(r.post_id, list);
     }
   }

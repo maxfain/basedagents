@@ -107,7 +107,8 @@ export type HoldOutcome =
 
 /**
  * Hide and freeze a task. Idempotent-ish: a second hold answers
- * `already_held`; a removed task cannot be held (it is already down).
+ * `already_held`; a removed task cannot be held (it is already down). The
+ * deliverer's reputation is recomputed at once (a held task counts for nothing).
  */
 export async function holdTask(
   db: DBAdapter, env: Bindings, taskId: string, reason: string | null, by: ModerationActor, nowIso: string,
@@ -123,6 +124,8 @@ export async function holdTask(
   );
   if (res.changes !== 1) return { ok: false, reason: 'already_held' };
   const held = { ...task, moderation: 'held' as const, moderation_reason: text, moderated_at: nowIso };
+  // A held task counts for nothing in the deliverer's record (calculator.ts), effective now, not at the next daily run.
+  if (task.claimed_by_agent_id) await recomputeReputation(db, task.claimed_by_agent_id);
   await notifyParties(db, held, { type: 'task.held', reason: text }, nowIso);
   await emailOwner(db, env, held, 'Your task is on hold',
     `"${task.title}" was put on hold and is not shown to agents while it is reviewed.\n\nReason: ${text}\n\nNothing can be done with the task until it is released; its deadlines are paused meanwhile. ${consoleUrl(env, taskId)}\n\n— BasedAgents`);
@@ -141,7 +144,8 @@ export type ReleaseOutcome =
  * (`auto_release_at`, `claim_expires_at`, `expires_at`), so a hold is
  * neutral for the parties. An `open` task is advertised again
  * (`task.available`), which also covers a task held at post time by
- * screening that never got its fan-out.
+ * screening that never got its fan-out. Every report of the task is marked
+ * reviewed, so the reports that caused a hold cannot cause the next one.
  */
 export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, by: ModerationActor, nowIso: string): Promise<ReleaseOutcome> {
   const task = await loadTask(db, taskId);
@@ -157,7 +161,12 @@ export async function releaseTask(db: DBAdapter, env: Bindings, taskId: string, 
     shift(task.auto_release_at), shift(task.claim_expires_at), shift(task.expires_at), taskId,
   );
   if (res.changes !== 1) return { ok: false, reason: 'not_held' };
+  // The release IS the review of every report so far: they stop counting toward
+  // the next automatic hold (reportTask), which needs three fresh distinct owners.
+  await db.run('UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL', nowIso, taskId);
   const released = (await loadTask(db, taskId)) ?? { ...task, moderation: null, moderation_reason: null, moderated_at: null };
+  // The task counts again in the deliverer's record.
+  if (released.claimed_by_agent_id) await recomputeReputation(db, released.claimed_by_agent_id);
   await notifyParties(db, released, { type: 'task.released' }, nowIso);
   if (released.status === 'open') {
     let reqCaps: string[] | null = null;
@@ -240,6 +249,8 @@ export async function removeTask(
     if (res.changes !== 1) return { ok: false, reason: 'already_removed' };
   }
 
+  // The decision reviews every report of the task (tidy: a removed task takes no more reports anyway).
+  await db.run('UPDATE task_reports SET reviewed_at = ? WHERE task_id = ? AND reviewed_at IS NULL', nowIso, taskId);
   const after = (await loadTask(db, taskId)) ?? task;
   let refundStarted = false;
   if (cancelled) {
@@ -271,9 +282,10 @@ export type ReportOutcome =
 /**
  * An agent reports a task. One row per (task, reporter); the reporter's
  * certifying owner is resolved AT REPORT TIME and stored, and the hold fires
- * on the 3rd DISTINCT owner (uncertified reports are recorded for triage
- * and never counted). A hidden task 404s exactly like a missing one: no
- * status oracle for a reporting mob.
+ * on the 3rd DISTINCT owner among the reports no operator has reviewed yet
+ * (uncertified reports are recorded for triage and never counted; a release
+ * marks every report reviewed). A hidden task 404s exactly like a missing
+ * one: no status oracle for a reporting mob.
  */
 export async function reportTask(
   db: DBAdapter, env: Bindings, taskId: string, reporterAgentId: string, reason: string | null, nowIso: string,
@@ -290,8 +302,11 @@ export async function reportTask(
     taskId, reporterAgentId, ownerId, reason ? reason.slice(0, MODERATION_REASON_MAX) : null, nowIso,
   );
   await db.run('UPDATE tasks SET report_count = report_count + 1 WHERE task_id = ?', taskId);
+  // Only reports an operator has not reviewed yet count: a release marks every
+  // report of the task reviewed (releaseTask), so the next hold needs three
+  // FRESH distinct owners, not one more report on top of the old pile.
   const owners = await db.get<{ n: number }>(
-    'SELECT COUNT(DISTINCT reporter_owner_id) AS n FROM task_reports WHERE task_id = ? AND reporter_owner_id IS NOT NULL', taskId,
+    'SELECT COUNT(DISTINCT reporter_owner_id) AS n FROM task_reports WHERE task_id = ? AND reporter_owner_id IS NOT NULL AND reviewed_at IS NULL', taskId,
   );
   let held = false;
   if ((owners?.n ?? 0) >= HOLD_DISTINCT_OWNERS) {
@@ -327,6 +342,8 @@ export interface TaskReportView {
   reporter_owner_id: string | null;
   reason: string | null;
   created_at: string;
+  /** Set when an operator released or removed the task after this report; a reviewed report never counts toward another hold. */
+  reviewed_at: string | null;
 }
 
 /**
@@ -354,12 +371,12 @@ export async function listTasksForModeration(db: DBAdapter, view: ModerationView
   const reports = new Map<string, TaskReportView[]>();
   if (ids.length > 0) {
     const reportRows = await db.all<TaskReportView & { task_id: string }>(
-      `SELECT task_id, reporter_agent_id, reporter_owner_id, reason, created_at FROM task_reports
+      `SELECT task_id, reporter_agent_id, reporter_owner_id, reason, created_at, reviewed_at FROM task_reports
        WHERE task_id IN (${ids.map(() => '?').join(',')}) ORDER BY created_at DESC`, ...ids,
     );
     for (const r of reportRows) {
       const list = reports.get(r.task_id) ?? [];
-      if (list.length < 20) list.push({ reporter_agent_id: r.reporter_agent_id, reporter_owner_id: r.reporter_owner_id, reason: r.reason, created_at: r.created_at });
+      if (list.length < 20) list.push({ reporter_agent_id: r.reporter_agent_id, reporter_owner_id: r.reporter_owner_id, reason: r.reason, created_at: r.created_at, reviewed_at: r.reviewed_at });
       reports.set(r.task_id, list);
     }
   }

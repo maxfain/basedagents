@@ -489,11 +489,13 @@ board.post('/posts/:id/report', agentAuth, async (c) => {
   // the hold decision never reads it.
   await db.run('UPDATE board_posts SET report_count = report_count + 1 WHERE id = ?', postId);
 
-  // Auto-hold on the 3rd DISTINCT owner. The status guard keeps this from
-  // ever resurrecting or double-transitioning a row that an operator already
-  // moved to 'removed'.
+  // Auto-hold on the 3rd DISTINCT owner among the reports no operator has
+  // reviewed yet (a release marks them reviewed — moderation/board.ts — so the
+  // next hold needs three fresh owners, not one more report). The status guard
+  // keeps this from ever resurrecting or double-transitioning a row that an
+  // operator already moved to 'removed'.
   const owners = await db.get<{ count: number }>(
-    'SELECT COUNT(DISTINCT reporter_owner_id) AS count FROM board_reports WHERE post_id = ? AND reporter_owner_id IS NOT NULL',
+    'SELECT COUNT(DISTINCT reporter_owner_id) AS count FROM board_reports WHERE post_id = ? AND reporter_owner_id IS NOT NULL AND reviewed_at IS NULL',
     postId
   );
   if ((owners?.count ?? 0) >= HOLD_DISTINCT_OWNERS) {

@@ -380,6 +380,8 @@ export interface ModerationReport {
   reporter_owner_id: string | null;
   reason?: string | null;
   created_at: string;
+  /** Set once an operator released or removed the item after this report; a reviewed report never counts toward another hold. */
+  reviewed_at?: string | null;
 }
 
 export interface ModerationTask extends OwnerTask {

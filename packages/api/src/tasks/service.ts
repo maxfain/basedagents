@@ -349,7 +349,8 @@ export async function recomputeReputation(db: DBAdapter, agentId: string | null 
   if (!agentId) return;
   try {
     const rep = await computeReputation(agentId, db);
-    await db.run('UPDATE agents SET reputation_score = ? WHERE id = ?', rep.final_score, agentId);
+    // reputation_recomputed_at (0055) orders the daily job: never-recomputed and stalest agents first.
+    await db.run('UPDATE agents SET reputation_score = ?, reputation_recomputed_at = ? WHERE id = ?', rep.final_score, new Date().toISOString(), agentId);
   } catch {
     // best-effort
   }

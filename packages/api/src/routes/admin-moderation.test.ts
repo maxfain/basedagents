@@ -219,7 +219,7 @@ describe('board post actions', () => {
     const posts = res.data.posts as Json[];
     expect(posts.map((p) => p.id)).toEqual(['post_r2', 'post_r1']);
     expect(posts[0].report_count).toBe(3);
-    expect(posts[0].reports).toEqual([{ reporter_agent_id: deliverer.agentId, reporter_owner_id: 'ow_x', created_at: expect.any(String) }]);
+    expect(posts[0].reports).toEqual([{ reporter_agent_id: deliverer.agentId, reporter_owner_id: 'ow_x', created_at: expect.any(String), reviewed_at: null }]);
     expect(res.data.counts).toEqual({ held: 0, reported: 2, removed: 0 });
   });
 });
