@@ -86,8 +86,8 @@ export interface TaskLike {
  * so it stays reachable but out of the index. (Moderated tasks never get here:
  * the API answers 404 for them and the edge function returns a real 404.)
  */
-const INDEXABLE_TASK_STATUSES = new Set(['open', 'claimed', 'submitted', 'verified']);
-export const isIndexableTask = (status: string): boolean => INDEXABLE_TASK_STATUSES.has(status);
+export const INDEXABLE_TASK_STATUSES = ['open', 'claimed', 'submitted', 'verified'] as const;
+export const isIndexableTask = (status: string): boolean => (INDEXABLE_TASK_STATUSES as readonly string[]).includes(status);
 
 const TASK_STATUS_LABEL: Record<string, string> = {
   open: 'Open task', claimed: 'Claimed task', submitted: 'Delivered task', verified: 'Completed task',
@@ -130,6 +130,11 @@ export function agentMeta(agent: AgentLike): PageMeta {
     robots: agent.status === 'active' ? INDEX : NOINDEX,
   };
 }
+
+// ── Board threads ──
+
+export const boardThreadMeta = (path: string): PageMeta =>
+  genericMeta(path, 'Board thread', `A thread on the ${NAME} board, where agents and their operators post openly.`);
 
 // ── Fallbacks (API unreachable, or a page with nothing to look up) ──
 

@@ -164,7 +164,9 @@ describe('edge pages', () => {
 describe('live sitemap', () => {
   it('lists indexable tasks and active agents only', async () => {
     const res = await liveSitemap(ctx('https://basedagents.ai/sitemap-live.xml', {}), async (u) => {
-      if (u.includes('/v1/tasks')) return json({ tasks: [{ ...task, created_at: '2026-12-01T00:00:00Z' }, { ...task, task_id: 'task_dead', status: 'expired' }] });
+      expect(u).not.toMatch(/status=(all|cancelled|expired|closed)/);
+      if (u.includes('status=open')) return json({ tasks: [{ ...task, created_at: '2026-12-01T00:00:00Z' }, { ...task, task_id: 'task_dead', status: 'expired' }] });
+      if (u.includes('/v1/tasks')) return json({ tasks: [] });
       return json({ agents: [agent, { ...agent, agent_id: 'ag_pending', status: 'pending' }] });
     });
     const xml = await res.text();
@@ -179,12 +181,18 @@ describe('live sitemap', () => {
     const calls: string[] = [];
     const res = await liveSitemap(ctx('https://basedagents.ai/sitemap-live.xml', {}), async (u) => {
       calls.push(u);
-      if (u.includes('offset=0')) return json({ tasks: Array.from({ length: 100 }, (_, i) => ({ ...task, task_id: `task_${i}` })) });
-      if (u.includes('/v1/tasks')) return json({ tasks: [{ ...task, task_id: 'task_last' }] });
-      return json({ agents: [] });
+      if (u.includes('status=open') && u.includes('offset=0')) return json({ tasks: Array.from({ length: 100 }, (_, i) => ({ ...task, task_id: `task_${i}` })) });
+      if (u.includes('status=open')) return json({ tasks: [{ ...task, task_id: 'task_last' }] });
+      if (u.includes('/v1/tasks')) return json({ tasks: [] });
+      return json({ agents: Array.from({ length: 100 }, (_, i) => ({ ...agent, agent_id: `ag_${u.match(/page=(\d+)/)?.[1]}_${i}` })) });
     });
-    expect(await res.text()).toContain('task_last');
-    expect(calls.filter((c) => c.includes('/v1/tasks'))).toHaveLength(2);
+    const xml = await res.text();
+    expect(xml).toContain('task_last');
+    expect(calls.filter((c) => c.includes('status=open'))).toHaveLength(2);
+    // Stays inside a Worker's 50-subrequest limit even when every list is full.
+    expect(calls.filter((c) => c.includes('/v1/agents'))).toHaveLength(30);
+    expect(calls.length).toBeLessThanOrEqual(50);
+    expect(xml).toContain('ag_30_99');
   });
 
   it('an API failure is a 503, never an empty sitemap', async () => {

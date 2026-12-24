@@ -5,7 +5,7 @@ import { canonicalFor, INDEX, type PageMeta } from '../seo/head.js';
 type RouteKey = keyof typeof routeMeta;
 
 /** Write a page's title, description, canonical and social tags into the live document. */
-function applyToDocument(meta: Pick<PageMeta, 'title' | 'description' | 'canonical' | 'robots'>): void {
+function applyToDocument(meta: PageMeta): void {
   document.title = meta.title;
   const set = (selector: string, attr: string, value: string) => {
     const el = document.head.querySelector<HTMLElement>(selector);
@@ -18,10 +18,38 @@ function applyToDocument(meta: Pick<PageMeta, 'title' | 'description' | 'canonic
   set('meta[property="og:url"]', 'content', meta.canonical);
   set('meta[name="twitter:title"]', 'content', meta.title);
   set('meta[name="twitter:description"]', 'content', meta.description);
-  // Only pages served with a robots tag carry one (src/seo/head.ts applyHead).
-  // Keep it in step so a tag left by the page the visitor arrived on never
-  // describes this one.
-  set('meta[name="robots"]', 'content', meta.robots ?? INDEX);
+  // Robots and JSON-LD describe one page: write this page's, creating the tag
+  // when the document the visitor arrived on had none (the homepage ships no
+  // robots tag; the atlas removes its own on exit), and drop the last page's
+  // structured data when this one has none.
+  let robots = document.head.querySelector<HTMLMetaElement>('meta[name="robots"]');
+  if (!robots) {
+    robots = document.createElement('meta');
+    robots.name = 'robots';
+    document.head.appendChild(robots);
+  }
+  robots.content = meta.robots ?? INDEX;
+
+  let ld = document.head.querySelector<HTMLScriptElement>(JSON_LD);
+  if (meta.jsonLd) {
+    if (!ld) {
+      ld = document.createElement('script');
+      ld.type = 'application/ld+json';
+      ld.setAttribute('data-page-jsonld', '');
+      document.head.appendChild(ld);
+    }
+    ld.textContent = JSON.stringify(meta.jsonLd);
+  } else {
+    ld?.remove();
+  }
+}
+
+const JSON_LD = 'script[data-page-jsonld]';
+
+/** Leaving a page: its `noindex` and its structured data must not describe the next one (which may set no head at all). */
+function clearPageOnly(): void {
+  document.head.querySelector<HTMLMetaElement>('meta[name="robots"]')?.setAttribute('content', INDEX);
+  document.head.querySelector(JSON_LD)?.remove();
 }
 
 /**
@@ -43,7 +71,11 @@ export function useRouteMeta(route: RouteKey): void {
  */
 export function usePageMeta(meta: PageMeta | null): void {
   const { title, description, canonical, robots } = meta ?? {};
+  // jsonLd is a fresh object each render: key the effect on its text.
+  const jsonLd = meta?.jsonLd ? JSON.stringify(meta.jsonLd) : undefined;
   useEffect(() => {
-    if (title && description && canonical) applyToDocument({ title, description, canonical, robots });
-  }, [title, description, canonical, robots]);
+    if (!title || !description || !canonical) return undefined;
+    applyToDocument({ title, description, canonical, robots, jsonLd: jsonLd ? JSON.parse(jsonLd) : undefined });
+    return clearPageOnly;
+  }, [title, description, canonical, robots, jsonLd]);
 }

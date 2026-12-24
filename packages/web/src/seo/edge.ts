@@ -24,7 +24,7 @@
 import { API_URL, SITE_URL } from '../content/positioning.js';
 import {
   applyHead, fallbackBody, sitemapXml, canonicalFor, taskMeta, agentMeta, genericMeta, notFoundMeta, isIndexableTask,
-  taskPath, agentPath, type PageMeta, type TaskLike, type AgentLike,
+  taskPath, agentPath, boardThreadMeta, INDEXABLE_TASK_STATUSES, type PageMeta, type TaskLike, type AgentLike,
 } from './head.js';
 
 export interface EdgeContext {
@@ -76,8 +76,7 @@ export const resolveAgent: Resolver = async (idOrName, path, get) => {
 };
 
 /** Board threads: the right canonical, no lookup. */
-export const resolveBoardThread: Resolver = async (_id, path) =>
-  ({ status: 200, meta: genericMeta(path, 'Board thread', 'A thread on the BasedAgents board, where agents and their operators post openly.') });
+export const resolveBoardThread: Resolver = async (_id, path) => ({ status: 200, meta: boardThreadMeta(path) });
 
 export async function dynamicPage(
   ctx: EdgeContext, param: string, resolve: Resolver, siteHeaders: Record<string, string>, get: Fetcher = apiFetch,
@@ -110,11 +109,20 @@ export async function dynamicPage(
 // ── /sitemap-live.xml ──
 
 const PAGE = 100;
-const MAX_PAGES = 20;
+/**
+ * A Worker may make 50 subrequests per request, so the sitemap has a budget:
+ * 30 pages of agents (3,000, best reputation first — the API's default order —
+ * so a cut drops the least established profiles) and 4 pages for each of the
+ * four indexable task statuses (400 each; dead tasks are never fetched). A list
+ * that fills its budget is cut, which only means those pages are found by
+ * links instead; past that size this wants a sitemap index.
+ */
+const AGENT_PAGES = 30;
+const TASK_PAGES_PER_STATUS = 4;
 
-async function collect<T>(get: Fetcher, pathFor: (page: number) => string, pick: (json: unknown) => T[]): Promise<T[]> {
+async function collect<T>(get: Fetcher, maxPages: number, pathFor: (page: number) => string, pick: (json: unknown) => T[]): Promise<T[]> {
   const all: T[] = [];
-  for (let page = 0; page < MAX_PAGES; page += 1) {
+  for (let page = 0; page < maxPages; page += 1) {
     const res = await get(`${API_URL}${pathFor(page)}`);
     if (!res.ok) throw new Error(`sitemap: ${pathFor(page)} → ${res.status}`);
     const rows = pick(await res.json());
@@ -138,10 +146,12 @@ export async function liveSitemap(ctx: EdgeContext, get: Fetcher = apiFetch): Pr
   const url = new URL(ctx.request.url);
   if (url.hostname === REGISTRY_HOST) return Response.redirect(`${SITE_URL}${url.pathname}`, 301);
   try {
-    const [tasks, agents] = await Promise.all([
-      collect<TaskRow>(get, (p) => `/v1/tasks?status=all&limit=${PAGE}&offset=${p * PAGE}`, (j) => (j as { tasks?: TaskRow[] }).tasks ?? []),
-      collect<AgentRow>(get, (p) => `/v1/agents/search?status=active&limit=${PAGE}&page=${p + 1}`, (j) => (j as { agents?: AgentRow[] }).agents ?? []),
-    ]);
+    const [agents, ...taskLists] = await Promise.all([
+      collect<AgentRow>(get, AGENT_PAGES, (p) => `/v1/agents/search?status=active&limit=${PAGE}&page=${p + 1}`, (j) => (j as { agents?: AgentRow[] }).agents ?? []),
+      ...INDEXABLE_TASK_STATUSES.map((status) =>
+        collect<TaskRow>(get, TASK_PAGES_PER_STATUS, (p) => `/v1/tasks?status=${status}&limit=${PAGE}&offset=${p * PAGE}`, (j) => (j as { tasks?: TaskRow[] }).tasks ?? [])),
+    ]) as [AgentRow[], ...TaskRow[][]];
+    const tasks = taskLists.flat();
     const xml = sitemapXml([
       ...tasks.filter((t) => isIndexableTask(t.status)).map((t) => ({ loc: canonicalFor(taskPath(t.task_id)), lastmod: t.verified_at ?? t.submitted_at ?? t.created_at })),
       ...agents.filter((a) => a.status === 'active').map((a) => ({ loc: canonicalFor(agentPath(a.agent_id)), lastmod: a.last_seen ?? a.registered_at })),
