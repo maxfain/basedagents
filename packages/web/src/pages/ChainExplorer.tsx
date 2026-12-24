@@ -1,4 +1,5 @@
 import React, { useState, useCallback } from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { useChain } from '../hooks';
 import ChainEntryRow from '../components/ChainEntryRow';
 import CodeSnippet from '../components/CodeSnippet';
@@ -13,6 +14,7 @@ const verifyCommand = `$ curl https://api.basedagents.ai/v1/chain?from=1&to=100 
 ✓ Chain integrity intact`;
 
 export default function ChainExplorer(): React.ReactElement {
+  useRouteMeta('/chain');
   const [jumpTo, setJumpTo] = useState('');
   // Page tracks the "to" end of the range. undefined = latest
   const [rangeEnd, setRangeEnd] = useState<number | undefined>(undefined);

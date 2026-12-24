@@ -2,6 +2,10 @@ User-agent: *
 Allow: /
 
 Sitemap: https://basedagents.ai/sitemap.xml
+# Blog posts: generated at build time (scripts/prerender.mjs).
+Sitemap: https://basedagents.ai/sitemap-blog.xml
+# Tasks and agent profiles: read live from the API (functions/sitemap-live.xml.ts).
+Sitemap: https://basedagents.ai/sitemap-live.xml
 # Agent Atlas: generated at build time from the atlas launch manifest — only
 # editorially approved routes are listed (src/atlas/README.md).
 Sitemap: https://basedagents.ai/sitemap-atlas.xml

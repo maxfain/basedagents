@@ -1,14 +1,17 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { useParams, Link } from 'react-router-dom';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { posts } from '../blog';
+import { usePageMeta } from '../hooks/useRouteMeta';
+import { blogPostMeta } from '../seo/head';
 
 function formatDate(iso: string): string {
   return new Date(iso).toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
+    timeZone: 'UTC', // calendar days: same in every time zone and in the prerendered HTML
   });
 }
 
@@ -16,13 +19,7 @@ export default function BlogPost(): React.ReactElement {
   const { slug } = useParams<{ slug: string }>();
   const post = posts.find((p) => p.slug === slug);
 
-  useEffect(() => {
-    if (post) {
-      document.title = `${post.title} — BasedAgents`;
-      const meta = document.querySelector('meta[name="description"]');
-      if (meta) meta.setAttribute('content', post.description);
-    }
-  }, [post]);
+  usePageMeta(post ? blogPostMeta(post) : null);
 
   if (!post) {
     return (

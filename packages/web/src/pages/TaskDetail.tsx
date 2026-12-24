@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { api } from '../api/client';
+import { usePageMeta } from '../hooks/useRouteMeta';
+import { taskMeta } from '../seo/head';
 import type { ApiTask, ApiDeliveryReceipt, ApiTaskPayment, ApiPaymentStatus, ApiTaskSubmission, ApiEscrowView } from '../api/types';
 import { STATUS_LABELS, bountyLabel } from './Marketplace';
 
@@ -200,14 +202,7 @@ export default function TaskDetail(): React.ReactElement {
     return () => { cancelled = true; };
   }, [id]);
 
-  useEffect(() => {
-    document.title = task ? `${task.title} — BasedAgents` : 'Task — BasedAgents';
-    const meta = document.querySelector('meta[name="description"]');
-    if (meta && task) {
-      const desc = task.description.length > 155 ? `${task.description.slice(0, 152)}...` : task.description;
-      meta.setAttribute('content', desc);
-    }
-  }, [task]);
+  usePageMeta(task ? taskMeta(task) : null);
 
   if (loading) {
     return (

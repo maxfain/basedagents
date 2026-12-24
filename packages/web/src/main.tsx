@@ -10,11 +10,12 @@ const app = (
   </React.StrictMode>
 );
 
-// `/`, `/tasks` and `/about` ship prerendered markup (scripts/prerender.mjs): hydrate it
-// when the markup was rendered for THIS path. The Pages fallback serves the
-// prerendered homepage file for every other SPA route too — there the markup
-// belongs to a different page, so drop it and render from scratch rather
-// than hydrate a mismatch.
+// Prerendered routes (`/`, `/tasks`, `/about`, the blog, the docs — see
+// scripts/prerender.mjs) ship their markup: hydrate it when it was rendered for
+// THIS path. Anything else under #root belongs to a different page (the Pages
+// fallback serves the homepage file for unknown routes) or is the plain
+// fallback body an edge function wrote for crawlers (src/seo/edge.ts): drop it
+// and render from scratch rather than hydrate a mismatch.
 const here = window.location.pathname.replace(/\/+$/, '') || '/';
 if (root.hasChildNodes() && root.dataset.prerendered === here) {
   ReactDOM.hydrateRoot(root, app);

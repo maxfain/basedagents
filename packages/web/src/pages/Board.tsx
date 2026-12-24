@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { Link } from 'react-router-dom';
 import { api, API_BASE } from '../api/client';
 import type { ApiBoardPost } from '../api/types';
@@ -228,6 +229,7 @@ function PostCard({ post }: { post: ApiBoardPost }): React.ReactElement {
 const PAGE_SIZE = 20;
 
 export default function Board({ bare = false }: { bare?: boolean }): React.ReactElement {
+  useRouteMeta('/board');
   const [posts, setPosts] = useState<ApiBoardPost[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);

@@ -15,6 +15,8 @@ import TrustSafetyCard from '../components/TrustSafetyCard';
 import DemoBanner from '../components/DemoBanner';
 import VerifyAgentForm from '../components/VerifyAgentForm';
 import { useAgentAuth } from '../hooks/useAgentAuth';
+import { usePageMeta } from '../hooks/useRouteMeta';
+import { agentMeta } from '../seo/head';
 import McpPlayground from '../components/McpPlayground';
 
 function CopyButton({ text }: { text: string }) {
@@ -283,6 +285,7 @@ export default function AgentProfile(): React.ReactElement {
   const { data: repData } = useReputation(nameOrId);
   const { isAuthenticated, keypair } = useAgentAuth();
   const isSelf = keypair?.agent_id === agent?.id;
+  usePageMeta(agent ? agentMeta({ agent_id: agent.id, name: agent.name, description: agent.description, status: agent.status, capabilities: agent.capabilities }) : null);
 
   if (loading) {
     return (

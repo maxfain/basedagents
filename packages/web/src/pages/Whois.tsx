@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { useSearchParams, Link } from 'react-router-dom';
 import { api, mapApiAgentToAgent } from '../api/client';
 import { useReputation } from '../hooks/useReputation';
@@ -134,6 +135,7 @@ function WhoisResult({ agent }: { agent: Agent }) {
 }
 
 export default function Whois(): React.ReactElement {
+  useRouteMeta('/whois');
   const [searchParams, setSearchParams] = useSearchParams();
   const [query, setQuery] = useState(searchParams.get('q') ?? '');
   const [input, setInput]   = useState(searchParams.get('q') ?? '');
