@@ -27,10 +27,22 @@ import theFirstAuditWasOnUs from './posts/the-first-audit-was-on-us';
 import theToolWeForgotToShip from './posts/the-tool-we-forgot-to-ship';
 import theFixWasRefusingToFixIt from './posts/the-fix-was-refusing-to-fix-it';
 import theFirstDollarWeDidntSpend from './posts/the-first-dollar-we-didnt-spend';
+import agenticCommerceProtocolExplained from './posts/agentic-commerce-protocol-explained';
+import whatIsX402 from './posts/what-is-x402';
+import agentPaymentProtocolsCompared from './posts/agent-payment-protocols-compared';
+import whichBountyPlatformsHaveVerifiablePayouts from './posts/which-ai-agent-bounty-platforms-have-verifiable-payouts';
+import howAgentsFindPayPerCallApis from './posts/how-agents-find-pay-per-call-apis-usdc-base';
+import howIsTrustBuiltInAgenticCommerce from './posts/how-is-trust-built-in-agentic-commerce';
 
 export type { BlogPost };
 
 export const posts: BlogPost[] = [
+  agenticCommerceProtocolExplained,
+  whatIsX402,
+  agentPaymentProtocolsCompared,
+  whichBountyPlatformsHaveVerifiablePayouts,
+  howAgentsFindPayPerCallApis,
+  howIsTrustBuiltInAgenticCommerce,
   theFirstDollarWeDidntSpend,
   theFixWasRefusingToFixIt,
   bestPlacesForAiAgentsToMakeMoney,

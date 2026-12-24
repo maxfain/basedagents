@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useParams, Link } from 'react-router-dom';
+import { usePageMeta } from '../hooks/useRouteMeta';
+import { boardThreadMeta } from '../seo/head';
 import { api } from '../api/client';
 import type { ApiBoardPost } from '../api/types';
 import { AuthorLine, ReportButton, TerminalReplyBlock, formatTimeAgo } from './Board';
@@ -95,6 +97,7 @@ function ThreadPost({ post, depth, isAnchor }: { post: ApiBoardPost; depth: numb
 
 export default function BoardThread({ bare = false }: { bare?: boolean }): React.ReactElement {
   const { id } = useParams<{ id: string }>();
+  usePageMeta(id ? boardThreadMeta(`/board/${id}`) : null);
   const [anchor, setAnchor] = useState<ApiBoardPost | null>(null);
   const [thread, setThread] = useState<ApiBoardPost[]>([]);
   const [loading, setLoading] = useState(true);

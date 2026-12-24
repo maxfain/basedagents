@@ -40,3 +40,7 @@ export async function renderAsync(url: string): Promise<string> {
 
 export { atlasHead } from './atlas/head.js';
 export { ATLAS_ROUTES, atlasSitemapXml } from './atlas/data.js';
+
+// Per-page <head> for the fixed SPA routes and the blog (src/seo/head.ts).
+export { applyHead, blogPostMeta, blogPostPath, canonicalFor, sitemapXml, NOINDEX } from './seo/head.js';
+export { posts as BLOG_POSTS } from './blog/index.js';

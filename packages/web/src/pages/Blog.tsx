@@ -1,21 +1,21 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import { posts } from '../blog';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 
 function formatDate(iso: string): string {
   return new Date(iso).toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'long',
     day: 'numeric',
+    // Dates are calendar days (YYYY-MM-DD, parsed as UTC): format them in UTC so
+    // the day is the same in every time zone, and in the prerendered HTML.
+    timeZone: 'UTC',
   });
 }
 
 export default function Blog(): React.ReactElement {
-  useEffect(() => {
-    document.title = 'Blog — BasedAgents';
-    const meta = document.querySelector('meta[name="description"]');
-    if (meta) meta.setAttribute('content', 'Insights on AI agent identity, trust, and the agentic web from the BasedAgents team.');
-  }, []);
+  useRouteMeta('/blog');
 
   return (
     <div className="container" style={{ paddingTop: 64, paddingBottom: 64 }}>

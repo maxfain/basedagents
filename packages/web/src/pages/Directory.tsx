@@ -1,4 +1,5 @@
 import React, { useState, useMemo } from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { Link } from 'react-router-dom';
 import { useAgentSearch } from '../hooks';
 import type { SearchParams } from '../api/types';
@@ -11,6 +12,7 @@ type StatusTab = 'all' | 'active' | 'pending';
 type SortOption = 'reputation' | 'registered_at' | 'name';
 
 export default function Directory({ bare = false }: { bare?: boolean }): React.ReactElement {
+  useRouteMeta('/agents');
   const [search, setSearch] = useState('');
   const [capFilter, setCapFilter] = useState('');
   const [protoFilter, setProtoFilter] = useState('');

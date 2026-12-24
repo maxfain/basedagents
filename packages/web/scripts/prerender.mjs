@@ -28,7 +28,7 @@ const pos = JSON.parse(readFileSync(join(web, 'src/content/positioning.json'), '
 const build = spawnSync('npx', ['vite', 'build', '--ssr', 'src/entry-server.tsx', '--outDir', 'dist-ssr', '--logLevel', 'warn'], { cwd: web, stdio: 'inherit' });
 if (build.status !== 0) { console.error('prerender: SSR build failed'); process.exit(1); }
 
-const { render, renderAsync, atlasHead, ATLAS_ROUTES, atlasSitemapXml } = await import(pathToFileURL(join(ssrDir, 'entry-server.js')).href);
+const { render, renderAsync, atlasHead, ATLAS_ROUTES, atlasSitemapXml, applyHead, blogPostMeta, blogPostPath, canonicalFor, sitemapXml, BLOG_POSTS, NOINDEX } = await import(pathToFileURL(join(ssrDir, 'entry-server.js')).href);
 const template = readFileSync(join(dist, 'index.html'), 'utf8');
 if (!template.includes('<div id="root"></div>')) { console.error('prerender: dist/index.html has no empty #root'); process.exit(1); }
 
@@ -61,6 +61,41 @@ for (const route of pos.routes.prerendered) {
   writeFileSync(out, html);
   console.log(`prerendered ${route} → ${out.replace(web + '/', '')} (${markup.length} bytes of markup)`);
 }
+// ── Every other indexed SPA route, and the blog (src/seo/head.ts) ──────────
+// Without a file of its own a route is answered with the homepage's HTML —
+// homepage <title>, homepage canonical — and search engines file it as a copy
+// of `/`. So each route in routes.indexed, and every blog post, gets
+// `<route>.html` with its own head. The blog and the docs are static content,
+// so their markup is prerendered too; the rest (live data) ship an empty #root
+// and render in the browser as before.
+const htmlFile = (route) => join(dist, `${route.replace(/^\//, '')}.html`);
+const WITH_MARKUP = new Set(['/blog', '/docs/getting-started']);
+function writeSpaPage(route, meta, withMarkup) {
+  let opts = {};
+  if (withMarkup) {
+    const markup = render(route);
+    if (!markup || markup.length < 500) { console.error(`prerender: ${route} rendered ${markup?.length ?? 0} bytes`); process.exit(1); }
+    opts = { rootHtml: markup, rootAttr: `data-prerendered="${route}"` };
+  }
+  const out = htmlFile(route);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, applyHead(template, meta, opts));
+}
+let spaCount = 0;
+for (const route of pos.routes.indexed) {
+  const meta = pos.routeMeta[route];
+  if (!meta) { console.error(`prerender: no routeMeta for indexed route ${route} (src/content/positioning.ts)`); process.exit(1); }
+  writeSpaPage(route, { ...meta, canonical: canonicalFor(route) }, WITH_MARKUP.has(route));
+  spaCount += 1;
+}
+for (const post of BLOG_POSTS) writeSpaPage(blogPostPath(post.slug), blogPostMeta(post), true);
+writeFileSync(join(dist, 'sitemap-blog.xml'), sitemapXml(BLOG_POSTS.map((p) => ({ loc: canonicalFor(blogPostPath(p.slug)), lastmod: p.updatedAt ?? p.publishedAt }))));
+// The shell the Pages Functions fill in per request for /tasks/:id, /agents/:id,
+// /agent/:name and /board/:id (src/seo/edge.ts). Noindex as shipped: on its own
+// URL it is not a page.
+writeFileSync(join(dist, 'spa-shell.html'), applyHead(template, { title: pos.name, description: pos.siteDescription, canonical: canonicalFor('/'), robots: NOINDEX }));
+console.log(`wrote ${spaCount} SPA route heads + ${BLOG_POSTS.length} blog posts → dist/sitemap-blog.xml, dist/spa-shell.html`);
+
 // ── Agent Atlas (src/atlas) ────────────────────────────────────────────────
 // Every route in the atlas route manifest becomes `<route>.html` with its own
 // <title>, description, canonical, og/twitter tags, robots and JSON-LD.

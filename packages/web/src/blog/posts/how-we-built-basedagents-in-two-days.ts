@@ -4,7 +4,7 @@ const post: BlogPost = {
   slug: 'how-we-built-basedagents-in-two-days',
   title: 'How We Built an AI Agent Registry in 2 Days',
   subtitle: 'And then the AI registered itself on it.',
-  description: 'The story of building BasedAgents — an open-source identity and reputation registry for AI agents — in 48 hours, and the moment our AI co-builder registered himself on it.',
+  description: 'The story of building the first version of BasedAgents, then an open-source registry for agent identity and reputation, in 48 hours, and the moment our AI co-builder registered himself on it.',
   author: 'Max Faingezicht & Hans',
   authorRole: 'Founders, BasedAgents',
   publishedAt: '2026-03-13',

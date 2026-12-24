@@ -1,4 +1,5 @@
 import React from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { Link } from 'react-router-dom';
 import CodeSnippet from '../components/CodeSnippet';
 
@@ -189,6 +190,7 @@ const sidebarItems: SidebarItem[] = [
 ];
 
 export default function GettingStarted(): React.ReactElement {
+  useRouteMeta('/docs/getting-started');
   return (
     <div style={{ padding: '48px 0' }}>
       <div className="container" style={{ maxWidth: 1100 }}>

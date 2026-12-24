@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useRouteMeta } from '../hooks/useRouteMeta';
 import { Link } from 'react-router-dom';
 import CodeSnippet from '../components/CodeSnippet';
 import AgentBanner from '../components/AgentBanner';
@@ -144,6 +145,7 @@ await client.updateProfile(kp, {
 });`;
 
 export default function Register(): React.ReactElement {
+  useRouteMeta('/register');
   const [tab, setTab] = useState<'cli' | 'sdk' | 'api'>('cli');
 
   return (
